@@ -63,7 +63,7 @@ try:
         QDialog, QSizePolicy, QComboBox, QTableWidget, QTableWidgetItem, QListView
     )
     from PyQt6.QtCore import (
-        Qt, QEvent, QThread, pyqtSignal, QTimer, PYQT_VERSION_STR, QSize,
+        Qt, QEvent, QThread, QThreadPool, pyqtSignal, QTimer, PYQT_VERSION_STR, QSize,
         QModelIndex, QItemSelectionModel
     )
     from PyQt6.QtGui import (
@@ -1288,6 +1288,7 @@ Click to configure advanced options."""
         self.data_table.setMouseTracking(True)
         # Ensure at least ~10 rows are visible without needing to resize
         self.data_table.setMinimumHeight(260)
+        self.data_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.data_table.cellEntered.connect(self._on_data_table_cell_entered)
         self.data_table.cellChanged.connect(self._on_data_cell_changed)
         self.data_table.viewport().installEventFilter(self)
@@ -1404,10 +1405,35 @@ Click to configure advanced options."""
             self.protocol_table.paste_completed.connect(self._on_protocol_paste_completed)
         proto_layout.addWidget(self.protocol_table)
 
-        # --- export button ---
-        export_btn = QPushButton("Export Results CSV")
-        export_btn.clicked.connect(self._export_protocol_csv)
-        proto_layout.addWidget(export_btn)
+        # --- two-button export & accumulated table action bar ---
+        action_frame = QFrame()
+        action_layout = QHBoxLayout(action_frame)
+        action_layout.setContentsMargins(0, 2, 0, 2)
+        action_layout.setSpacing(6)
+
+        self.add_to_table_btn = QPushButton("Add to table")
+        self.add_to_table_btn.setToolTip("Add or update this image's rows in accumulated_protocol.csv")
+        self.add_to_table_btn.clicked.connect(self._add_or_update_in_accumulated_table)
+        action_layout.addWidget(self.add_to_table_btn)
+
+        self.review_and_add_btn = QPushButton("Mark Reviewed && Add")
+        self.review_and_add_btn.setToolTip("Mark image as reviewed, add/update in accumulated table, and advance to next")
+        self.review_and_add_btn.clicked.connect(self._mark_reviewed_and_add_to_table)
+        action_layout.addWidget(self.review_and_add_btn)
+
+        self.add_all_reviewed_btn = QPushButton("Add All Reviewed")
+        self.add_all_reviewed_btn.setToolTip("Batch-add all reviewed images in the output directory to accumulated_protocol.csv")
+        self.add_all_reviewed_btn.clicked.connect(self._add_all_reviewed_to_table)
+        action_layout.addWidget(self.add_all_reviewed_btn)
+
+        action_layout.addStretch()
+
+        self.export_image_csv_btn = QPushButton("Export this image")
+        self.export_image_csv_btn.setToolTip("Export only this image's Results table to a standalone CSV file")
+        self.export_image_csv_btn.clicked.connect(self._export_protocol_csv)
+        action_layout.addWidget(self.export_image_csv_btn)
+
+        proto_layout.addWidget(action_frame)
 
         self.results_tab_widget.addTab(proto_tab, "Results")
 
@@ -1862,6 +1888,32 @@ Click to configure advanced options."""
             safely_stop_thread(thread, timeout_ms=1000, force_terminate=True)
         if hasattr(self, '_orphaned_threads'):
             self._orphaned_threads.clear()
+
+        loaders = list(getattr(self, "_active_loaders", ()))
+        current_loader = getattr(self, "_file_state_loader", None)
+        if current_loader is not None and current_loader not in loaders:
+            loaders.append(current_loader)
+        for loader in loaders:
+            try:
+                loader.cancel()
+            except Exception:
+                pass
+            signals = getattr(loader, "signals", None)
+            if signals is not None:
+                for sig_name in ("state_ready", "finished"):
+                    sig = getattr(signals, sig_name, None)
+                    if sig is not None:
+                        try:
+                            sig.disconnect()
+                        except (TypeError, RuntimeError, AttributeError):
+                            pass
+        self._file_state_loader = None
+        if hasattr(self, "_active_loaders"):
+            self._active_loaders.clear()
+        try:
+            QThreadPool.globalInstance().waitForDone(2000)
+        except Exception:
+            pass
 
         if self.original_pil_image:
             self._close_pil_image_safely(self.original_pil_image)
@@ -2927,29 +2979,8 @@ Click to configure advanced options."""
 
                     item = QTableWidgetItem(display_value)
                     item.setData(Qt.ItemDataRole.UserRole + 1, overlay_data)
-
-                    is_editable = bool(column.get("editable")) and column_id in editable_fields
-                    if not is_editable:
-                        item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                    else:
-                        parser = "str"
-                        value_type = str(column.get("value_type", "text")).lower()
-                        if column_id == "outliers":
-                            parser = "outliers"
-                        elif value_type == "float":
-                            parser = "float"
-                        elif value_type == "int":
-                            parser = "int"
-                        item.setData(
-                            Qt.ItemDataRole.UserRole,
-                            {
-                                "source": source,
-                                "element_index": element_index,
-                                "field": column_id,
-                                "parser": parser,
-                            },
-                        )
-
+                    # Data tab is a 100% read-only extraction inspector (edits belong in OCR / Results).
+                    item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                     self.data_table.setItem(row_idx, col_idx, item)
 
             self.data_table.setSortingEnabled(True)
@@ -3208,6 +3239,7 @@ Click to configure advanced options."""
                 self.current_analysis_result['protocol_rows'] = rows
         self._refresh_filter_combos()
         self._apply_protocol_filters()
+        self._sync_accumulated_table_ui()
 
     def _refresh_filter_combos(self):
         """
@@ -3267,7 +3299,7 @@ Click to configure advanced options."""
             res_dict = getattr(self.session, 'result', None)
         if res_dict:
             chart_type = str(res_dict.get('chart_type', '')).lower()
-        active_cols = get_protocol_columns(chart_type)
+        active_cols = get_protocol_columns(chart_type, res_dict)
         col_ids     = [c[0] for c in active_cols]
         col_labels  = [c[1] for c in active_cols]
 
@@ -3372,6 +3404,11 @@ Click to configure advanced options."""
 
                 if row_dict.get('_monotonicity_warning') and col_id in ('whisker_low', 'q1', 'median', 'q3', 'whisker_high'):
                     item.setBackground(QColor('#5a3015'))
+                elif row_dict.get('_override_outdated') and col_id in (row_dict.get('_field_sources') or {}):
+                    item.setBackground(QColor('#5a4515'))
+                    item.setToolTip(
+                        "Possibly outdated: manual value override was recorded before the latest axis recalibration."
+                    )
 
                 table.setItem(r_idx, c_idx, item)
 
@@ -3386,7 +3423,7 @@ Click to configure advanced options."""
         chart_type = ''
         if self.current_analysis_result:
             chart_type = str(self.current_analysis_result.get('chart_type', '')).lower()
-        active_cols = get_protocol_columns(chart_type)
+        active_cols = get_protocol_columns(chart_type, self.current_analysis_result)
         if col_idx >= len(active_cols):
             return
         col_id, _, is_numeric = active_cols[col_idx]
@@ -3489,6 +3526,15 @@ Click to configure advanced options."""
                 "Warning: Box plot quartiles/whiskers are non-monotonic (Min <= Q1 <= Median <= Q3 <= Max)",
                 5000,
             )
+        elif col_id in (
+            "value", "value_x", "value_y", "median", "q1", "q3",
+            "whisker_low", "whisker_high", "error_bar_value"
+        ):
+            msg = "ℹ️ Value overridden manually; axis calibration has not changed."
+            if hasattr(self, "statusBar") and self.statusBar():
+                self.statusBar().showMessage(msg, 4000)
+            if hasattr(self, "update_status"):
+                self.update_status(msg)
 
         # Step 7: Refresh visible cells
         if callable(refresh_fn):
@@ -3505,7 +3551,7 @@ Click to configure advanced options."""
         import math
 
         chart_type = str(self.current_analysis_result.get("chart_type", "")).lower()
-        active_cols = get_protocol_columns(chart_type)
+        active_cols = get_protocol_columns(chart_type, self.current_analysis_result)
         rows = self.current_analysis_result.get("protocol_rows", [])
         ensure_row_uids(rows)
         table = self.protocol_table
@@ -3580,7 +3626,7 @@ Click to configure advanced options."""
         from visual.data_tab_schema import build_data_tab_model
 
         chart_type = str(self.current_analysis_result.get("chart_type", "")).lower()
-        active_cols = get_protocol_columns(chart_type)
+        active_cols = get_protocol_columns(chart_type, self.current_analysis_result)
         uid_set = set(row_uids)
         table = self.protocol_table
 
@@ -3631,10 +3677,11 @@ Click to configure advanced options."""
         finally:
             table.blockSignals(False)
 
-        # Keep Data tab inspector model synchronized
+        # Keep Data tab inspector model and accumulated-table button state synchronized
         self.current_analysis_result["data_tab_model"] = build_data_tab_model(self.current_analysis_result)
         if hasattr(self, "data_table"):
             self._populate_data_tab()
+        self._sync_accumulated_table_ui()
 
     def _load_context_file(self):
         # Start the dialog in the input folder if available, else home dir
@@ -3723,22 +3770,181 @@ Click to configure advanced options."""
         if not dest:
             return
 
-        # --- Use the same dynamic column list shown in the table ---
+        # --- Use the same dynamic column list shown in the table (1:1 parity) ---
         from core.protocol_row_builder import get_protocol_columns
         chart_type = str(self.current_analysis_result.get('chart_type', '')).lower()
-        active_cols = get_protocol_columns(chart_type)
+        active_cols = get_protocol_columns(chart_type, self.current_analysis_result)
         col_ids = [c[0] for c in active_cols]
 
-        import csv as _csv
         try:
-            with open(dest, 'w', newline='', encoding='utf-8') as f:
-                writer = _csv.DictWriter(f, fieldnames=col_ids, extrasaction='ignore')
-                writer.writeheader()
-                for row in filtered:
-                    writer.writerow({k: ('' if row.get(k) is None else row.get(k, '')) for k in col_ids})
+            if not ExportManager.export_protocol_csv(filtered, str(dest), columns=col_ids):
+                raise RuntimeError("Header verification failed while exporting protocol CSV")
             self.update_status(f"Results CSV exported: {dest}")
         except Exception as exc:
             QMessageBox.warning(self, "Export Error", f"Failed to export CSV:\n{exc}")
+
+    def _resolve_output_dir(self) -> Optional[Path]:
+        raw = ""
+        if hasattr(self, "output_path_edit") and self.output_path_edit is not None:
+            raw = self.output_path_edit.text().strip()
+        if not raw and getattr(self, "output_dir", None):
+            raw = str(self.output_dir)
+        if not raw and getattr(self, "current_image_path", None):
+            raw = str(Path(self.current_image_path).parent)
+        return Path(raw) if raw else None
+
+    def _sync_accumulated_table_ui(self) -> str:
+        """Update 'Add to table' / 'Update in table' button label and file list table_state."""
+        from core.accumulated_table import (
+            TABLE_STATE_IN_TABLE,
+            TABLE_STATE_MODIFIED,
+            TABLE_STATE_NOT_ADDED,
+            get_image_table_state,
+        )
+        out_dir = self._resolve_output_dir()
+        if not self.current_analysis_result or out_dir is None:
+            if hasattr(self, "add_to_table_btn") and self.add_to_table_btn is not None:
+                self.add_to_table_btn.setText("Add to table")
+            return TABLE_STATE_NOT_ADDED
+
+        stem = (
+            self._get_unique_stem(self.current_image_path)
+            if getattr(self, "current_image_path", None) and hasattr(self, "_get_unique_stem")
+            else None
+        )
+        state = get_image_table_state(out_dir, self.current_analysis_result, stem=stem)
+        if hasattr(self, "add_to_table_btn") and self.add_to_table_btn is not None:
+            if state in (TABLE_STATE_IN_TABLE, TABLE_STATE_MODIFIED):
+                self.add_to_table_btn.setText("Update in table")
+            else:
+                self.add_to_table_btn.setText("Add to table")
+
+        if (
+            hasattr(self, "file_list_model")
+            and self.file_list_model is not None
+            and getattr(self, "current_image_path", None)
+        ):
+            self.file_list_model.update_file_state(
+                str(self.current_image_path),
+                table_state=state,
+            )
+        return state
+
+    def _add_or_update_in_accumulated_table(self) -> bool:
+        """Add or update the current image's protocol rows in the accumulated project table."""
+        if not self.current_analysis_result:
+            QMessageBox.information(self, "Accumulated Table", "No analysis results to add.")
+            return False
+
+        out_dir = self._resolve_output_dir()
+        if out_dir is None:
+            QMessageBox.warning(self, "Accumulated Table", "Please set an output directory first.")
+            return False
+
+        from core.accumulated_table import (
+            check_external_csv_modification,
+            upsert_image_to_accumulated_table,
+        )
+
+        self._update_results_from_gui()
+        stem = (
+            self._get_unique_stem(self.current_image_path)
+            if getattr(self, "current_image_path", None) and hasattr(self, "_get_unique_stem")
+            else None
+        )
+
+        policy = "overwrite"
+        save_as_path = None
+        if check_external_csv_modification(out_dir):
+            box = QMessageBox(self)
+            box.setWindowTitle("External CSV Modification Detected")
+            box.setText(
+                "accumulated_protocol.csv was modified outside Plot-in.\n"
+                "How would you like to proceed?"
+            )
+            merge_btn = box.addButton("Merge External Changes", QMessageBox.ButtonRole.AcceptRole)
+            overwrite_btn = box.addButton("Overwrite", QMessageBox.ButtonRole.DestructiveRole)
+            save_as_btn = box.addButton("Save As New...", QMessageBox.ButtonRole.ActionRole)
+            cancel_btn = box.addButton(QMessageBox.StandardButton.Cancel)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == cancel_btn or clicked is None:
+                return False
+            elif clicked == merge_btn:
+                policy = "merge"
+            elif clicked == save_as_btn:
+                policy = "save_as_new"
+                chosen, _ = QFileDialog.getSaveFileName(
+                    self,
+                    "Save Accumulated CSV As",
+                    str(out_dir / "accumulated_protocol_new.csv"),
+                    "CSV Files (*.csv);;All Files (*)",
+                )
+                if not chosen:
+                    return False
+                save_as_path = chosen
+            else:
+                policy = "overwrite"
+
+        try:
+            ctx = (
+                self.context.data_manager.get_context()
+                if hasattr(self, "context") and self.context and getattr(self.context, "data_manager", None)
+                else {}
+            )
+            report = upsert_image_to_accumulated_table(
+                out_dir,
+                self.current_analysis_result,
+                stem=stem,
+                context=ctx,
+                on_external_change=policy,
+                save_as_path=save_as_path,
+            )
+            self._sync_accumulated_table_ui()
+            verb = "Updated" if report["status"] == "updated" else "Added"
+            warnings = []
+            if report["blank_value_rows"] > 0:
+                warnings.append(f"{report['blank_value_rows']} blank/uncalibrated")
+            if report["low_confidence_rows"] > 0:
+                warnings.append(f"{report['low_confidence_rows']} low-conf")
+            warn_suffix = f" (⚠️ {', '.join(warnings)})" if warnings else ""
+            self.update_status(
+                f"✅ {verb} {report['row_count']} row(s) in accumulated table "
+                f"(total: {report['total_table_rows']} rows){warn_suffix}"
+            )
+            return True
+        except Exception as exc:
+            QMessageBox.warning(self, "Accumulated Table Error", f"Failed to update accumulated table:\n{exc}")
+            return False
+
+    def _mark_reviewed_and_add_to_table(self) -> bool:
+        """Mark current image as reviewed, upsert into accumulated table, and advance to next image."""
+        if not self.mark_image_reviewed():
+            return False
+        if not self._add_or_update_in_accumulated_table():
+            return False
+        self.next_image()
+        return True
+
+    def _add_all_reviewed_to_table(self) -> Dict[str, Any]:
+        """Batch-add all reviewed images in the output directory to the accumulated table."""
+        out_dir = self._resolve_output_dir()
+        if out_dir is None:
+            QMessageBox.warning(self, "Accumulated Table", "Please set an output directory first.")
+            return {"images_added": 0, "images_updated": 0, "total_table_rows": 0}
+        from core.accumulated_table import add_all_reviewed_to_accumulated_table
+        ctx = (
+            self.context.data_manager.get_context()
+            if hasattr(self, "context") and self.context and getattr(self.context, "data_manager", None)
+            else {}
+        )
+        report = add_all_reviewed_to_accumulated_table(out_dir, context=ctx)
+        self._sync_accumulated_table_ui()
+        self.update_status(
+            f"✅ Batch table update: {report['images_added']} added, "
+            f"{report['images_updated']} updated (total: {report['total_table_rows']} rows)"
+        )
+        return report
 
     def schedule_image_update(self):
         """
@@ -3906,7 +4112,7 @@ Click to configure advanced options."""
         # straight back over the correction (and Recalibrate would then snapshot the stale text).
         # Rebuild untouched rows from the corrected elements first; rows the user edited in the
         # Results table are preserved by merge_context_into_rows.
-        if (ocr_edited and self.current_analysis_result is not None
+        if (ocr_edited and refresh_ui and self.current_analysis_result is not None
                 and self.current_analysis_result.get("protocol_rows")
                 and hasattr(self, "_refresh_protocol_rows_from_result")):
             self._refresh_protocol_rows_from_result()
@@ -4244,6 +4450,10 @@ Click to configure advanced options."""
             previous_result, normalized_refreshed,
             protected_texts=[o.get("text") for o in collect_label_overrides(previous_result)],
         )
+        prev_value_overrides = previous_result.get("value_overrides")
+        if isinstance(prev_value_overrides, list) and prev_value_overrides:
+            import copy
+            normalized_refreshed["value_overrides"] = copy.deepcopy(prev_value_overrides)
         report = (normalized_refreshed.get("metadata") or {}).get("label_overrides")
         override_warning = ""
         if isinstance(report, dict) and report.get("applied", 0) < report.get("requested", 0):
@@ -4256,6 +4466,16 @@ Click to configure advanced options."""
         normalized_refreshed["data_tab_model"] = build_data_tab_model(normalized_refreshed)
         self.current_analysis_result = normalized_refreshed
         self._refresh_protocol_rows_from_result()
+        outdated_overrides = sum(
+            1
+            for r in (self.current_analysis_result.get("protocol_rows") or [])
+            if isinstance(r, dict) and r.get("_override_outdated")
+        )
+        if outdated_overrides > 0:
+            outdated_msg = (
+                f"⚠️ {outdated_overrides} manual value override(s) may be outdated after calibration change."
+            )
+            override_warning = f"{override_warning}  {outdated_msg}".strip() if override_warning else outdated_msg
 
         if self.base_image_with_detections:
             self._close_pil_image_safely(self.base_image_with_detections)
@@ -4342,7 +4562,7 @@ def main():
     # Create and add new handlers
     formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(name)s - %(message)s')
     
-    file_handler = logging.FileHandler(log_file, mode='w')
+    file_handler = logging.FileHandler(log_file, mode='w', encoding='utf-8')
     file_handler.setLevel(default_level)
     file_handler.setFormatter(formatter)
     root_logger.addHandler(file_handler)
@@ -4412,10 +4632,12 @@ def main():
     window = ModernChartAnalysisApp(context)
     window.show()
     
+    exit_code = 0
     try:
-        sys.exit(app.exec())
-    except SystemExit:
+        exit_code = app.exec()
+    finally:
         window.cleanup_resources()
+    sys.exit(exit_code)
 
 
 if __name__ == "__main__":

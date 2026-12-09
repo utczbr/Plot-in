@@ -63,6 +63,7 @@ class FileListRoles:
     ConfidenceRole = Qt.ItemDataRole.UserRole + 4
     FailureReasonRole = Qt.ItemDataRole.UserRole + 5
     IsCachedRole = Qt.ItemDataRole.UserRole + 6
+    TableStateRole = Qt.ItemDataRole.UserRole + 7
 
 
 # ---------------------------------------------------------------------------
@@ -92,6 +93,7 @@ class FileItem:
     confidence: Optional[float] = None
     failure_reason: Optional[str] = None
     is_cached: bool = False
+    table_state: str = "not_added"
 
 
 # ---------------------------------------------------------------------------
@@ -132,6 +134,10 @@ class FileListModel(QAbstractListModel):
                 lines.append(f"Failure: {item.failure_reason}")
             if item.is_cached:
                 lines.append("✓ Results cached")
+            if item.table_state == "in_table":
+                lines.append("Table: In accumulated table")
+            elif item.table_state == "modified_since_add":
+                lines.append("Table: Modified since addition")
             return "\n".join(lines)
 
         elif role == FileListRoles.FilePathRole:
@@ -146,6 +152,8 @@ class FileListModel(QAbstractListModel):
             return item.failure_reason
         elif role == FileListRoles.IsCachedRole:
             return item.is_cached
+        elif role == FileListRoles.TableStateRole:
+            return item.table_state
 
         return None
 
@@ -170,30 +178,31 @@ class FileListModel(QAbstractListModel):
     def update_file_state(
         self,
         file_path: str,
-        state: Union[str, ImageReviewState],
+        state: Optional[Union[str, ImageReviewState]] = None,
         confidence: Optional[float] = None,
         failure_reason: Optional[str] = None,
         is_cached: Optional[bool] = None,
+        table_state: Optional[str] = None,
     ) -> bool:
-        """Update review state for a file by path. Returns True if row was found and updated."""
+        """Update review state and/or accumulated-table presence state for a file by path."""
         row = self._path_to_row.get(file_path)
         if row is None or not (0 <= row < len(self._items)):
             return False
 
-        if hasattr(state, "value"):
-            state = state.value
-
         item = self._items[row]
-
-        # Precedence guard: never downgrade an active cached state to PENDING
-        if (item.is_cached or item.state != ImageReviewState.PENDING.value) and state == ImageReviewState.PENDING.value:
-            return False
-
         changed = False
 
-        if item.state != state:
-            item.state = state
-            changed = True
+        if state is not None:
+            if hasattr(state, "value"):
+                state = state.value
+            # Precedence guard: never downgrade an active cached state to PENDING
+            if (item.is_cached or item.state != ImageReviewState.PENDING.value) and state == ImageReviewState.PENDING.value:
+                if table_state is None:
+                    return False
+            elif item.state != state:
+                item.state = state
+                changed = True
+
         if confidence is not None and item.confidence != confidence:
             item.confidence = confidence
             changed = True
@@ -202,6 +211,9 @@ class FileListModel(QAbstractListModel):
             changed = True
         if is_cached is not None and item.is_cached != is_cached:
             item.is_cached = is_cached
+            changed = True
+        if table_state is not None and item.table_state != table_state:
+            item.table_state = table_state
             changed = True
 
         if changed:
@@ -216,6 +228,7 @@ class FileListModel(QAbstractListModel):
                     FileListRoles.ConfidenceRole,
                     FileListRoles.FailureReasonRole,
                     FileListRoles.IsCachedRole,
+                    FileListRoles.TableStateRole,
                 ],
             )
         return True
@@ -439,7 +452,10 @@ class FileStateLoader(QRunnable):
         generation: int = 0,
     ) -> None:
         super().__init__()
-        self.setAutoDelete(True)
+        # Lifecycle is managed by _active_loaders / cleanup_resources; keeping
+        # autoDelete=False prevents QThreadPool from freeing the Python wrapper
+        # while signals or cancellation are still active during shutdown.
+        self.setAutoDelete(False)
         self.output_dir = Path(output_dir) if output_dir else None
         self.file_paths = list(file_paths)
         self.unique_stems = dict(unique_stems)
@@ -451,142 +467,166 @@ class FileStateLoader(QRunnable):
     def cancel(self) -> None:
         self._is_cancelled = True
 
-    def run(self) -> None:
-        if not self.output_dir or not self.output_dir.is_dir() or not self.file_paths:
-            self.signals.finished.emit()
+    def _emit_state(
+        self,
+        fpath: str,
+        state: str,
+        conf: Optional[float],
+        reason: Optional[str],
+        is_cached: Optional[bool],
+    ) -> None:
+        if self._is_cancelled:
             return
-
-        from visual.file_list_controller import (
-            build_image_identity_metadata,
-            compute_unique_image_stem,
-            verify_identity_metadata,
-        )
-
-        for fpath in self.file_paths:
-            if self._is_cancelled:
-                break
-
-            stem = self.unique_stems.get(fpath) or compute_unique_image_stem(fpath)
-            failed_file = self.output_dir / f"{stem}_failed.json"
-            summary_file = self.output_dir / f"{stem}_summary.json"
-            analysis_file = self.output_dir / f"{stem}_analysis.json"
-
-            # Fallback to raw stem only when unique_stems was not populated and legacy file exists
-            if (
-                fpath not in self.unique_stems
-                and not failed_file.is_file()
-                and not summary_file.is_file()
-                and not analysis_file.is_file()
-            ):
-                raw_stem = Path(fpath).stem
-                if (
-                    (self.output_dir / f"{raw_stem}_failed.json").is_file()
-                    or (self.output_dir / f"{raw_stem}_summary.json").is_file()
-                    or (self.output_dir / f"{raw_stem}_analysis.json").is_file()
-                ):
-                    stem = raw_stem
-                    failed_file = self.output_dir / f"{stem}_failed.json"
-                    summary_file = self.output_dir / f"{stem}_summary.json"
-                    analysis_file = self.output_dir / f"{stem}_analysis.json"
-
-            # 1. Failed marker
-            if failed_file.is_file():
-                reason = "Analysis failed"
-                try:
-                    with open(failed_file, "r", encoding="utf-8") as f:
-                        f_data = json.load(f)
-                    if isinstance(f_data, dict):
-                        reason = f_data.get("reason") or reason
-                except Exception:
-                    pass
-                self.signals.state_ready.emit(
-                    fpath,
-                    ImageReviewState.FAILED.value,
-                    None,
-                    reason,
-                    False,
-                    self.generation,
-                )
-                continue
-
-            # 2. Summary sidecar (lightweight + identity check)
-            if summary_file.is_file():
-                try:
-                    with open(summary_file, "r", encoding="utf-8") as f:
-                        summary_data = json.load(f)
-                    if isinstance(summary_data, dict) and verify_identity_metadata(
-                        fpath, summary_data.get("_image_identity")
-                    ):
-                        state = derive_image_state(summary_data, threshold=self.threshold)
-                        conf = summary_data.get("min_confidence")
-                        self.signals.state_ready.emit(
-                            fpath,
-                            state,
-                            conf,
-                            None,
-                            True,
-                            self.generation,
-                        )
-                        continue
-                except Exception as ex:
-                    logger.debug("Failed to read summary %s: %s", summary_file, ex)
-
-            # 3. Analysis JSON exists
-            if analysis_file.is_file():
-                self.signals.state_ready.emit(
-                    fpath,
-                    ImageReviewState.UNKNOWN.value,
-                    None,
-                    None,
-                    True,
-                    self.generation,
-                )
-                try:
-                    with open(analysis_file, "r", encoding="utf-8") as f:
-                        res = json.load(f)
-                    if isinstance(res, dict):
-                        stored_id = (
-                            res.get("_image_identity")
-                            or (res.get("metadata") or {}).get("image_identity")
-                        )
-                        if not verify_identity_metadata(fpath, stored_id):
-                            self.signals.state_ready.emit(
-                                fpath,
-                                ImageReviewState.PENDING.value,
-                                None,
-                                None,
-                                False,
-                                self.generation,
-                            )
-                            continue
-                        summary = build_summary(res)
-                        summary["_image_identity"] = stored_id or build_image_identity_metadata(fpath, unique_stem=stem)
-                        try:
-                            write_summary(summary_file, summary)
-                        except TypeError:
-                            write_summary(self.output_dir, stem, summary)
-                        state = derive_image_state(summary, threshold=self.threshold)
-                        conf = summary.get("min_confidence")
-                        self.signals.state_ready.emit(
-                            fpath,
-                            state,
-                            conf,
-                            None,
-                            True,
-                            self.generation,
-                        )
-                        continue
-                except Exception as ex:
-                    logger.warning("Failed to backfill summary for %s: %s", analysis_file, ex)
-
-            # 4. No valid cached files exist -> Pending
+        try:
             self.signals.state_ready.emit(
                 fpath,
-                ImageReviewState.PENDING.value,
-                None,
-                None,
-                False,
+                state,
+                conf,
+                reason,
+                is_cached,
                 self.generation,
             )
+        except RuntimeError:
+            self._is_cancelled = True
 
-        self.signals.finished.emit()
+    def _emit_finished(self) -> None:
+        try:
+            self.signals.finished.emit()
+        except RuntimeError:
+            pass
+
+    def run(self) -> None:
+        try:
+            if not self.output_dir or not self.output_dir.is_dir() or not self.file_paths:
+                return
+
+            from visual.file_list_controller import (
+                build_image_identity_metadata,
+                compute_unique_image_stem,
+                verify_identity_metadata,
+            )
+
+            for fpath in self.file_paths:
+                if self._is_cancelled:
+                    break
+
+                stem = self.unique_stems.get(fpath) or compute_unique_image_stem(fpath)
+                failed_file = self.output_dir / f"{stem}_failed.json"
+                summary_file = self.output_dir / f"{stem}_summary.json"
+                analysis_file = self.output_dir / f"{stem}_analysis.json"
+
+                # Fallback to raw stem only when unique_stems was not populated and legacy file exists
+                if (
+                    fpath not in self.unique_stems
+                    and not failed_file.is_file()
+                    and not summary_file.is_file()
+                    and not analysis_file.is_file()
+                ):
+                    raw_stem = Path(fpath).stem
+                    if (
+                        (self.output_dir / f"{raw_stem}_failed.json").is_file()
+                        or (self.output_dir / f"{raw_stem}_summary.json").is_file()
+                        or (self.output_dir / f"{raw_stem}_analysis.json").is_file()
+                    ):
+                        stem = raw_stem
+                        failed_file = self.output_dir / f"{stem}_failed.json"
+                        summary_file = self.output_dir / f"{stem}_summary.json"
+                        analysis_file = self.output_dir / f"{stem}_analysis.json"
+
+                # 1. Failed marker
+                if failed_file.is_file():
+                    reason = "Analysis failed"
+                    try:
+                        with open(failed_file, "r", encoding="utf-8") as f:
+                            f_data = json.load(f)
+                        if isinstance(f_data, dict):
+                            reason = f_data.get("reason") or reason
+                    except Exception:
+                        pass
+                    self._emit_state(
+                        fpath,
+                        ImageReviewState.FAILED.value,
+                        None,
+                        reason,
+                        False,
+                    )
+                    continue
+
+                # 2. Summary sidecar (lightweight + identity check)
+                if summary_file.is_file():
+                    try:
+                        with open(summary_file, "r", encoding="utf-8") as f:
+                            summary_data = json.load(f)
+                        if isinstance(summary_data, dict) and verify_identity_metadata(
+                            fpath, summary_data.get("_image_identity")
+                        ):
+                            state = derive_image_state(summary_data, threshold=self.threshold)
+                            conf = summary_data.get("min_confidence")
+                            self._emit_state(
+                                fpath,
+                                state,
+                                conf,
+                                None,
+                                True,
+                            )
+                            continue
+                    except Exception as ex:
+                        logger.debug("Failed to read summary %s: %s", summary_file, ex)
+
+                # 3. Analysis JSON exists
+                if analysis_file.is_file():
+                    self._emit_state(
+                        fpath,
+                        ImageReviewState.UNKNOWN.value,
+                        None,
+                        None,
+                        True,
+                    )
+                    try:
+                        with open(analysis_file, "r", encoding="utf-8") as f:
+                            res = json.load(f)
+                        if isinstance(res, dict):
+                            stored_id = (
+                                res.get("_image_identity")
+                                or (res.get("metadata") or {}).get("image_identity")
+                            )
+                            if not verify_identity_metadata(fpath, stored_id):
+                                self._emit_state(
+                                    fpath,
+                                    ImageReviewState.PENDING.value,
+                                    None,
+                                    None,
+                                    False,
+                                )
+                                continue
+                            summary = build_summary(res)
+                            summary["_image_identity"] = stored_id or build_image_identity_metadata(fpath, unique_stem=stem)
+                            try:
+                                write_summary(summary_file, summary)
+                            except TypeError:
+                                write_summary(self.output_dir, stem, summary)
+                            state = derive_image_state(summary, threshold=self.threshold)
+                            conf = summary.get("min_confidence")
+                            self._emit_state(
+                                fpath,
+                                state,
+                                conf,
+                                None,
+                                True,
+                            )
+                            continue
+                    except Exception as ex:
+                        logger.warning("Failed to backfill summary for %s: %s", analysis_file, ex)
+
+                # 4. No valid cached files exist -> Pending
+                self._emit_state(
+                    fpath,
+                    ImageReviewState.PENDING.value,
+                    None,
+                    None,
+                    False,
+                )
+        except Exception:
+            logger.exception("Unhandled error in FileStateLoader.run")
+        finally:
+            self._emit_finished()

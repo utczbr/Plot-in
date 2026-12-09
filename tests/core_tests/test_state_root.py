@@ -114,6 +114,13 @@ class TestIsWritableDir:
         path = Path("/nonexistent/completely/made/up")
         assert _is_writable_dir(path) is False
 
+    def test_returns_false_when_probe_raises_permission_error(self, tmp_path):
+        # Simulates Windows NTFS ACLs where os.access(..., W_OK) returns True
+        # even though creating files inside the directory is denied.
+        with mock.patch("shared.state_root.os.access", return_value=True):
+            with mock.patch("shared.state_root.tempfile.NamedTemporaryFile", side_effect=PermissionError("denied")):
+                assert _is_writable_dir(tmp_path) is False
+
 
 class TestEnsureStateDirs:
     def test_creates_directory_structure(self, tmp_path):

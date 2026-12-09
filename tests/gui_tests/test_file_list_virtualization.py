@@ -293,3 +293,30 @@ def test_has_icon_helper(mock_app_window):
     assert win.has_icon("triangle-exclamation-solid-full.svg") is True
     assert win.has_icon("circle-regular-full.svg") is True
     assert win.has_icon("non_existent_icon_xyz123.svg") is False
+
+
+def test_file_state_loader_handles_deleted_signals_gracefully(qapp, tmp_path):
+    """FileStateLoader.run() must not raise when LoaderSignals C++ wrapper is already deleted."""
+    output_dir = tmp_path / "output"
+    output_dir.mkdir(parents=True, exist_ok=True)
+    img1 = str(tmp_path / "chart1.png")
+
+    loader = FileStateLoader(
+        output_dir=str(output_dir),
+        file_paths=[img1],
+        unique_stems={img1: "chart1"},
+        threshold=0.60,
+    )
+
+    class _DeletedSignals:
+        @property
+        def state_ready(self):
+            raise RuntimeError("wrapped C/C++ object of type LoaderSignals has been deleted")
+
+        @property
+        def finished(self):
+            raise RuntimeError("wrapped C/C++ object of type LoaderSignals has been deleted")
+
+    loader.signals = _DeletedSignals()
+    loader.run()
+    assert loader._is_cancelled is True

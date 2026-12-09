@@ -19,8 +19,13 @@ import math
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.numeric_format import parse_user_float
-from core.protocol_row_builder import ensure_row_uids, get_protocol_columns
-from core.review_state import recompute_row_status
+from core.protocol_row_builder import (
+    CALIBRATED_VALUE_FIELDS,
+    ensure_row_uids,
+    get_calibration_signature,
+    get_protocol_columns,
+)
+from core.review_state import recompute_row_status, snapshot_row_original
 
 _UNSET = object()
 
@@ -44,6 +49,8 @@ class EditRecord:
     previous_element_snapshot: Optional[Dict[str, Any]] = None
     previous_bar_snapshot: Optional[Dict[str, Any]] = None
     previous_result_review_status: Any = _UNSET
+    had_value_overrides: bool = False
+    previous_value_overrides: Optional[List[Dict[str, Any]]] = None
     noop: bool = False
 
     @property
@@ -180,6 +187,8 @@ class RowEditService:
         prev_el_snap = copy.deepcopy(target_el) if target_el is not None else None
         prev_bar_snap = copy.deepcopy(target_bar) if target_bar is not None else None
         prev_res_status = result.get("review_status", _UNSET)
+        had_vo = "value_overrides" in result
+        prev_vo = copy.deepcopy(result.get("value_overrides")) if had_vo else None
 
         record = EditRecord(
             result=result,
@@ -195,18 +204,22 @@ class RowEditService:
             previous_element_snapshot=prev_el_snap,
             previous_bar_snapshot=prev_bar_snap,
             previous_result_review_status=prev_res_status,
+            had_value_overrides=had_vo,
+            previous_value_overrides=prev_vo,
         )
 
         # Snapshot _original on first non-status edit
-        if field != "review_status" and not isinstance(row.get("_original"), dict):
-            active_cols = get_protocol_columns(chart_type)
-            snap_keys = {c[0] for c in active_cols} | set(row.keys())
+        if field != "review_status":
+            active_cols = get_protocol_columns(chart_type, result)
+            extra_keys = {c[0] for c in active_cols}
             if field in ("outliers", "outliers_str"):
-                snap_keys |= {"outliers", "outliers_str"}
-            snap_keys -= {"review_status", "_uid", "_original", "_original_status", "_monotonicity_warning"}
-            row["_original"] = {k: copy.deepcopy(row.get(k)) for k in snap_keys}
-            if "_original_status" not in row:
-                row["_original_status"] = row.get("review_status", "auto")
+                extra_keys |= {"outliers", "outliers_str"}
+            snapshot_row_original(row, extra_keys=extra_keys)
+            field_sources = row.get("_field_sources")
+            if not isinstance(field_sources, dict):
+                field_sources = {}
+                row["_field_sources"] = field_sources
+            field_sources[field] = "value_override"
 
         # 1. Update protocol row
         row[field] = coerced_value
@@ -253,12 +266,112 @@ class RowEditService:
             new_status = _recompute_status(row, chart_type)
             if new_status == "corrected" and result.get("review_status") == "reviewed":
                 result["review_status"] = None
+            cls._sync_row_to_value_overrides(result, row, field, target_el)
         else:
             # Explicit status edit
             if coerced_value == "corrected" and result.get("review_status") == "reviewed":
                 result["review_status"] = None
 
         return record
+
+    @classmethod
+    def _sync_row_to_value_overrides(
+        cls,
+        result: Dict[str, Any],
+        row: Dict[str, Any],
+        edited_field: str,
+        target_el: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Persist or remove the row's active value overrides on `result['value_overrides']`."""
+        orig = row.get("_original") if isinstance(row.get("_original"), dict) else {}
+        fs = row.get("_field_sources") if isinstance(row.get("_field_sources"), dict) else {}
+
+        active_fields: Dict[str, Any] = {}
+        active_orig: Dict[str, Any] = {}
+        active_sources: Dict[str, str] = {}
+
+        for k, src in fs.items():
+            if src != "value_override":
+                continue
+            if k in orig and row.get(k) == orig.get(k):
+                continue
+            active_fields[k] = copy.deepcopy(row.get(k))
+            if k in orig:
+                active_orig[k] = copy.deepcopy(orig[k])
+            active_sources[k] = "value_override"
+            if k in ("outliers", "outliers_str"):
+                for mk in ("outliers", "outliers_str"):
+                    active_fields[mk] = copy.deepcopy(row.get(mk))
+                    if mk in orig:
+                        active_orig[mk] = copy.deepcopy(orig[mk])
+
+        overrides = result.get("value_overrides")
+        if not isinstance(overrides, list):
+            overrides = []
+
+        row_uid = row.get("_uid")
+        el_idx = row.get("element_index")
+        existing_idx: Optional[int] = None
+        for idx, entry in enumerate(overrides):
+            if not isinstance(entry, dict):
+                continue
+            if (row_uid and entry.get("row_uid") == row_uid) or (
+                el_idx is not None and entry.get("element_index") == el_idx
+            ):
+                existing_idx = idx
+                break
+
+        if not active_fields:
+            if existing_idx is not None:
+                overrides.pop(existing_idx)
+            if overrides:
+                result["value_overrides"] = overrides
+            else:
+                result.pop("value_overrides", None)
+            row.pop("_override_outdated", None)
+            return
+
+        raw_bbox = row.get("bbox") or (
+            (target_el.get("bbox") or target_el.get("xyxy")) if isinstance(target_el, dict) else None
+        )
+        bbox: Optional[List[float]] = None
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
+            try:
+                bbox = [float(v) for v in raw_bbox[:4]]
+            except (TypeError, ValueError):
+                bbox = None
+
+        existing_entry = overrides[existing_idx] if existing_idx is not None else None
+        if edited_field in CALIBRATED_VALUE_FIELDS:
+            cal_sig = get_calibration_signature(result.get("calibration"))
+            possibly_outdated = False
+            row.pop("_override_outdated", None)
+        elif existing_entry is not None:
+            cal_sig = existing_entry.get("calibration_signature")
+            possibly_outdated = bool(existing_entry.get("possibly_outdated", False))
+        else:
+            cal_sig = (
+                get_calibration_signature(result.get("calibration"))
+                if any(k in CALIBRATED_VALUE_FIELDS for k in active_fields)
+                else None
+            )
+            possibly_outdated = False
+
+        payload: Dict[str, Any] = {
+            "element_index": el_idx,
+            "bbox": bbox,
+            "row_uid": row_uid,
+            "fields": active_fields,
+            "original": active_orig,
+            "field_sources": active_sources,
+            "calibration_signature": cal_sig,
+            "possibly_outdated": possibly_outdated,
+        }
+        if existing_idx is not None:
+            overrides[existing_idx] = payload
+        else:
+            overrides.append(payload)
+        result["value_overrides"] = overrides
 
     @classmethod
     def _write_field_to_element(
@@ -361,6 +474,14 @@ class RowEditService:
                 row["outcome"] = value
             elif field == "col_label" and chart_type == "heatmap":
                 row["group"] = value
+        elif field == "axis":
+            norm_axis = (
+                "secondary"
+                if str(value or "").strip().lower() in ("secondary", "2nd", "y2", "x2")
+                else "primary"
+            )
+            el["axis"] = norm_axis
+            row["axis"] = norm_axis
         else:
             el[field] = value
 
@@ -401,3 +522,8 @@ class RowEditService:
             result.pop("review_status", None)
         else:
             result["review_status"] = record.previous_result_review_status
+
+        if record.had_value_overrides:
+            result["value_overrides"] = copy.deepcopy(record.previous_value_overrides)
+        else:
+            result.pop("value_overrides", None)

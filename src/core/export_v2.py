@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
 from calibration.conformal import derive_calibration_quality
-from core.protocol_row_builder import build_protocol_rows
+from core.protocol_row_builder import _get_baseline_value, build_protocol_rows
 from core.review_state import derive_image_state
 
 # ---------------------------------------------------------------------------
@@ -162,7 +162,8 @@ def _build_row_dict_35(
     )
 
     # Axis routing & calibration resolution
-    axis = row.get("axis") or (elem.get("axis") if elem else None) or "primary"
+    axis_raw = row.get("axis") or (elem.get("axis") if elem else None) or "primary"
+    axis = "secondary" if str(axis_raw).strip().lower() in ("secondary", "2nd", "y2", "x2") else "primary"
     if axis == "secondary" and isinstance(calibration.get("secondary"), dict):
         cal_y = calibration["secondary"]
     else:
@@ -225,8 +226,16 @@ def _build_row_dict_35(
     elif not cal_qual_x:
         cal_qual_x = ""
 
-    # Baseline value
+    # Baseline value (prefer calibrated baseline; compute if absent on row)
     baseline_value = row.get("baseline_value")
+    if baseline_value is None and result.get("baselines"):
+        baseline_value = _get_baseline_value(
+            result.get("baselines"),
+            calibration,
+            axis=axis,
+            has_calibration_key="calibration" in result,
+            value_is_pixels=bool(elem and elem.get("value_is_pixels")),
+        )
 
     # Uncertainties and intervals
     unc_minus = row.get("uncertainty_minus")

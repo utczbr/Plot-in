@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -35,13 +36,38 @@ def _platform_data_dir() -> Path:
 
 
 def _is_writable_dir(path: Path) -> bool:
-    """Check whether a directory is writable (or could be created writable)."""
+    """Check whether a directory is genuinely writable (or could be created writable).
+
+    Uses both os.access and a real temporary file probe because os.access(..., os.W_OK)
+    can return True on Windows NTFS directories (e.g. Program Files) even when ACLs
+    deny file creation.
+    """
+    target: Optional[Path] = None
     if path.exists():
-        return os.access(path, os.W_OK)
-    for parent in path.parents:
-        if parent.exists():
-            return os.access(parent, os.W_OK)
-    return False
+        if not path.is_dir():
+            return False
+        target = path
+    else:
+        for parent in path.parents:
+            if parent.exists():
+                if not parent.is_dir():
+                    return False
+                target = parent
+                break
+
+    if target is None or not os.access(target, os.W_OK):
+        return False
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target,
+            prefix=".plotin_write_probe_",
+            delete=True,
+        ):
+            pass
+        return True
+    except OSError:
+        return False
 
 
 def _repo_root() -> Path:

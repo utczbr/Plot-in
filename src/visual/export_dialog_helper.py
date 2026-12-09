@@ -160,20 +160,17 @@ def export_protocol_csv_dialog(
 
     dest_path = Path(dest)
 
-    # 4. Resolve columns shown in the protocol table
+    # 4. Resolve columns shown in the protocol table (1:1 parity with Results tab)
+    from core.export_manager import ExportManager
     from core.protocol_row_builder import get_protocol_columns
     chart_type = str((current_result or {}).get("chart_type", "")).lower()
-    active_cols = get_protocol_columns(chart_type)
+    active_cols = get_protocol_columns(chart_type, current_result)
     col_ids = [c[0] for c in active_cols]
 
-    # 5. Write the CSV
+    # 5. Write the CSV atomically with formula sanitization
     try:
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        with open(dest_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=col_ids, extrasaction="ignore")
-            writer.writeheader()
-            for row in filtered:
-                writer.writerow({k: ("" if row.get(k) is None else row.get(k, "")) for k in col_ids})
+        if not ExportManager.export_protocol_csv(filtered, str(dest_path), columns=col_ids):
+            raise RuntimeError("Header verification failed while exporting protocol CSV")
 
         status_msg = f"Results CSV exported: {dest_path}"
         if hasattr(parent_window, "update_status"):

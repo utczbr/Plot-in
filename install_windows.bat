@@ -1,8 +1,10 @@
 @echo off
-setlocal EnableDelayedExpansion
-cd /d %~dp0
+setlocal DisableDelayedExpansion
+set "SCRIPT_DIR=%~dp0"
+cd /d "%SCRIPT_DIR%"
 
-:: ── Step 1: Use a pre-built installer executable if one is present ────────
+rem -- Step 1: Use a pre-built installer executable if one is present --------
+set "EXE_FOUND="
 for %%F in (
     chart-analysis-installer-windows.exe
     chart-analysis-installer-windows-amd64.exe
@@ -11,43 +13,45 @@ for %%F in (
     chart-analysis-installer.exe
 ) do (
     if exist "%%~fF" (
-        "%%~fF" %*
-        exit /b %ERRORLEVEL%
+        set "EXE_FOUND=%%~fF"
+        goto :run_prebuilt_exe
     )
 )
 
-:: ── Step 2: Locate a Python 3 interpreter ────────────────────────────────
+rem -- Step 2: Locate a Python 3 interpreter --------------------------------
 set "PYTHON_EXE="
+set "PYTHON_ARGS="
 
-:: 2a. Try the Windows py launcher (most reliable when Python was installed via python.org)
+rem 2a. Try the Windows py launcher (most reliable when installed from python.org)
 where py >nul 2>&1
-if %ERRORLEVEL% EQU 0 (
-    py -3 --version >nul 2>&1
-    if %ERRORLEVEL% EQU 0 (
-        set "PYTHON_EXE=py -3"
-        goto :run_installer
-    )
-)
+if errorlevel 1 goto :try_python_cmd
+py -3 --version >nul 2>&1
+if errorlevel 1 goto :try_python_cmd
+set "PYTHON_EXE=py"
+set "PYTHON_ARGS=-3"
+goto :run_installer
 
-:: 2b. Try plain 'python' (Microsoft Store installs, conda, etc.)
+:try_python_cmd
+rem 2b. Try plain 'python' (skips Microsoft Store stub because --version fails on it)
 where python >nul 2>&1
-if %ERRORLEVEL% EQU 0 (
-    python --version >nul 2>&1
-    if %ERRORLEVEL% EQU 0 (
-        set "PYTHON_EXE=python"
-        goto :run_installer
-    )
-)
+if errorlevel 1 goto :try_python3_cmd
+python --version >nul 2>&1
+if errorlevel 1 goto :try_python3_cmd
+set "PYTHON_EXE=python"
+goto :run_installer
 
-:: 2c. Try 'python3'
+:try_python3_cmd
+rem 2c. Try 'python3'
 where python3 >nul 2>&1
-if %ERRORLEVEL% EQU 0 (
-    set "PYTHON_EXE=python3"
-    goto :run_installer
-)
+if errorlevel 1 goto :try_common_paths
+python3 --version >nul 2>&1
+if errorlevel 1 goto :try_common_paths
+set "PYTHON_EXE=python3"
+goto :run_installer
 
-:: 2d. Search common python.org install locations (3.11 and 3.12)
-for %%V in (313 312 311 310 39) do (
+:try_common_paths
+rem 2d. Search common python.org install locations (prefer 3.11, 3.12, 3.10 before 3.13)
+for %%V in (311 312 310 313) do (
     for %%D in (
         "%LOCALAPPDATA%\Programs\Python\Python%%V\python.exe"
         "%APPDATA%\Python\Python%%V\python.exe"
@@ -65,7 +69,7 @@ for %%V in (313 312 311 310 39) do (
 
 if defined PYTHON_EXE goto :run_installer
 
-:: ── No Python found ───────────────────────────────────────────────────────
+rem -- No Python found ------------------------------------------------------
 echo.
 echo [ERROR] Python 3 was not found on this computer.
 echo.
@@ -79,21 +83,39 @@ echo.
 pause
 exit /b 1
 
+:run_prebuilt_exe
+"%EXE_FOUND%" %*
+set "EXE_EXIT=%ERRORLEVEL%"
+if %EXE_EXIT% NEQ 0 (
+    echo.
+    echo [ERROR] Installer exited with code %EXE_EXIT%.
+    echo         See the messages above for details.
+    echo.
+    pause
+)
+exit /b %EXE_EXIT%
+
 :run_installer
-:: ── Step 3: Check for Visual C++ 2022 Redistributable ──────────────────
-:: onnxruntime 1.21+ requires it. Without it the app crashes with
-:: "ImportError: DLL load failed" on startup.
+setlocal EnableDelayedExpansion
+
+rem -- Step 3: Check for Visual C++ 2022 Redistributable --------------------
+rem onnxruntime 1.21+ requires it. Without it the app crashes with
+rem "ImportError: DLL load failed" on startup.
 set "VCRT_OK=0"
+set "VCRT_VER="
 reg query "HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" /v Version >nul 2>&1
-if %ERRORLEVEL% EQU 0 (
-    :: Registry key exists — check that the version is >= 14.30 (VS 2022)
+if !ERRORLEVEL! EQU 0 (
     for /f "tokens=3" %%V in ('reg query "HKLM\SOFTWARE\Microsoft\VisualStudio\14.0\VC\Runtimes\x64" /v Version 2^>nul ^| findstr /i "Version"') do (
         set "VCRT_VER=%%V"
     )
-    :: Version string looks like "v14.38.33130.0" — strip the leading 'v' and grab major.minor
+)
+if defined VCRT_VER (
     set "VCRT_VER=!VCRT_VER:v=!"
     for /f "tokens=1,2 delims=." %%A in ("!VCRT_VER!") do (
-        if %%A GEQ 14 if %%B GEQ 30 set "VCRT_OK=1"
+        if not "%%B"=="" (
+            if %%A GEQ 15 set "VCRT_OK=1"
+            if %%A EQU 14 if %%B GEQ 30 set "VCRT_OK=1"
+        )
     )
 )
 
@@ -119,14 +141,15 @@ if "!VCRT_OK!" == "0" (
     echo.
 )
 
-:: ── Step 4: Run the installer ─────────────────────────────────────────────
-echo Using Python: %PYTHON_EXE%
-%PYTHON_EXE% install.py %*
-if %ERRORLEVEL% NEQ 0 (
+rem -- Step 4: Run the installer --------------------------------------------
+echo Using Python: "!PYTHON_EXE!" !PYTHON_ARGS!
+"!PYTHON_EXE!" !PYTHON_ARGS! install.py %*
+set "INSTALL_EXIT=!ERRORLEVEL!"
+if !INSTALL_EXIT! NEQ 0 (
     echo.
-    echo [ERROR] Installation failed (exit code %ERRORLEVEL%).
+    echo [ERROR] Installation failed with exit code !INSTALL_EXIT!.
     echo         See the messages above for details.
     echo.
     pause
 )
-exit /b %ERRORLEVEL%
+exit /b !INSTALL_EXIT%

@@ -6,9 +6,24 @@ deriving image review state and recomputing row-level edit statuses.
 
 from __future__ import annotations
 
+import copy
 import math
 from enum import Enum
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, Iterable, List, Optional, Union
+
+CANONICAL_EDIT_SOURCES = ("ocr_edit", "value_override", "box_edit")
+
+_ROW_META_KEYS = frozenset({
+    "review_status",
+    "_uid",
+    "_original",
+    "_original_status",
+    "_monotonicity_warning",
+    "correction_count",
+    "edit_sources",
+    "_field_sources",
+    "_extra_sources",
+})
 
 
 class ImageReviewState(str, Enum):
@@ -84,44 +99,148 @@ def _values_equal(a: Any, b: Any) -> bool:
     return a == b
 
 
+def snapshot_row_original(
+    row: Dict[str, Any],
+    extra_keys: Optional[Iterable[str]] = None,
+) -> None:
+    """Capture a baseline `_original` snapshot on `row` before its first non-status edit."""
+    if isinstance(row.get("_original"), dict):
+        return
+    snap_keys = (set(row.keys()) | set(extra_keys or ())) - _ROW_META_KEYS
+    row["_original"] = {k: copy.deepcopy(row.get(k)) for k in snap_keys}
+    if "_original_status" not in row:
+        row["_original_status"] = row.get("review_status", "auto")
+
+
+def _logical_changed_keys(
+    row: Dict[str, Any],
+    changed_keys: List[str],
+    field_sources: Optional[Dict[str, str]],
+) -> List[str]:
+    """ Collapse coupled mirror field pairs so a single edit counts once in correction_count."""
+    keys = list(changed_keys)
+    fs = field_sources if isinstance(field_sources, dict) else {}
+
+    # 1. Box plot outliers & outliers_str are always updated together
+    if "outliers" in keys and "outliers_str" in keys:
+        keys.remove("outliers")
+
+    # 2. Scatter/Line/Area value_x mirrors into group unless group was edited independently
+    if "value_x" in keys and "group" in keys and "group" not in fs:
+        keys.remove("group")
+
+    # 3. Pie value <-> percent mirror
+    chart_type = str(row.get("chart_type") or "").lower()
+    if chart_type == "pie" and "value" in keys and "percent" in keys:
+        if "percent" in fs and "value" not in fs:
+            keys.remove("value")
+        elif "value" in fs and "percent" not in fs:
+            keys.remove("percent")
+
+    # 4. Heatmap row_label <-> outcome and col_label <-> group mirrors
+    if chart_type == "heatmap":
+        if "row_label" in keys and "outcome" in keys:
+            if "row_label" in fs and "outcome" not in fs:
+                keys.remove("outcome")
+            elif "outcome" in fs and "row_label" not in fs:
+                keys.remove("row_label")
+        if "col_label" in keys and "group" in keys:
+            if "col_label" in fs and "group" not in fs:
+                keys.remove("group")
+            elif "group" in fs and "col_label" not in fs:
+                keys.remove("col_label")
+
+    return keys
+
+
 def recompute_row_status(row: Dict[str, Any]) -> str:
     """
-    Recompute row review_status by comparing editable fields with row.get('_original').
+    Recompute row review_status, correction_count, and edit_sources by comparing
+    editable fields with row.get('_original').
 
     - Uses math.isclose(rel_tol=1e-7, abs_tol=1e-9) for floats.
     - Treats NaN as equivalent to NaN.
     - Treats None and "" as equivalent.
-    - If identical to _original: restores _original_status (default 'auto') and removes _original.
-    - If changed: sets review_status to 'corrected' and returns 'corrected'.
+    - If identical to _original (and no extra box_edit source): restores _original_status
+      (default 'auto'), removes _original, and resets correction_count=0, edit_sources=''.
+    - If changed: sets review_status to 'corrected', updates correction_count and edit_sources,
+      and returns 'corrected'.
     """
     original = row.get("_original")
+    extra_sources = [
+        s for s in (row.get("_extra_sources") or [])
+        if s in CANONICAL_EDIT_SOURCES
+    ]
+
     if original is None:
+        if extra_sources:
+            row["review_status"] = "corrected"
+            row["correction_count"] = len(extra_sources)
+            row["edit_sources"] = ",".join(
+                s for s in CANONICAL_EDIT_SOURCES if s in extra_sources
+            )
+            return "corrected"
         return row.get("review_status", "auto")
 
     if not isinstance(original, dict):
-        if _values_equal(row.get("value"), original):
+        if _values_equal(row.get("value"), original) and not extra_sources:
             restored = row.pop("_original_status", "auto")
             row.pop("_original", None)
+            row.pop("_field_sources", None)
             row["review_status"] = restored
+            row["correction_count"] = 0
+            row["edit_sources"] = ""
             return restored
         else:
             row["review_status"] = "corrected"
+            active = {"value_override"} | set(extra_sources)
+            row["correction_count"] = 1 + len(extra_sources)
+            row["edit_sources"] = ",".join(
+                s for s in CANONICAL_EDIT_SOURCES if s in active
+            )
             return "corrected"
 
-    is_changed = False
+    changed_keys: List[str] = []
     for key, orig_val in original.items():
+        if key in _ROW_META_KEYS:
+            continue
         curr_val = row.get(key)
         if not _values_equal(curr_val, orig_val):
-            is_changed = True
-            break
+            changed_keys.append(key)
 
-    if not is_changed:
+    field_sources = row.get("_field_sources")
+    if isinstance(field_sources, dict):
+        for k in list(field_sources.keys()):
+            if k not in changed_keys:
+                field_sources.pop(k, None)
+
+    logical_keys = _logical_changed_keys(row, changed_keys, field_sources if isinstance(field_sources, dict) else None)
+
+    if not logical_keys and not extra_sources:
         restored = row.pop("_original_status", "auto")
         row.pop("_original", None)
+        row.pop("_field_sources", None)
+        row.pop("_extra_sources", None)
         row["review_status"] = restored
+        row["correction_count"] = 0
+        row["edit_sources"] = ""
         return restored
     else:
         row["review_status"] = "corrected"
+        active_sources = set(extra_sources)
+        for k in logical_keys:
+            src = (
+                field_sources.get(k, "value_override")
+                if isinstance(field_sources, dict)
+                else "value_override"
+            )
+            if src not in CANONICAL_EDIT_SOURCES:
+                src = "value_override"
+            active_sources.add(src)
+        row["edit_sources"] = ",".join(
+            s for s in CANONICAL_EDIT_SOURCES if s in active_sources
+        )
+        row["correction_count"] = len(logical_keys) + len(extra_sources)
         return "corrected"
 
 

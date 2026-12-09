@@ -116,11 +116,17 @@ def mark_user_edit(item: Dict[str, Any], text: str) -> bool:
     """
     if text == item.get("text"):
         return False
+    if "_original_text" not in item and "text" in item:
+        item["_original_text"] = item.get("text")
     item["text"] = text
-    if text.strip():
+    if text.strip() and text != item.get("_original_text"):
+        item[USER_EDIT_FLAG] = True
+    elif text.strip() and "_original_text" not in item:
         item[USER_EDIT_FLAG] = True
     else:
         item.pop(USER_EDIT_FLAG, None)
+        if text == item.get("_original_text"):
+            item.pop("_original_text", None)
     refresh_cleaned_value(item, text)
     return True
 
@@ -244,7 +250,15 @@ def sync_edit_to_copies(result: Optional[Dict[str, Any]], item: Dict[str, Any], 
         if (isinstance(tick, dict) and tick is not item
                 and _bbox_key(tick.get("xyxy") or tick.get("bbox")) == key
                 and tick.get("text") != text):
+            if "_original_text" not in tick and "text" in tick:
+                tick["_original_text"] = tick.get("text")
             tick["text"] = text
+            if item.get(USER_EDIT_FLAG) and text != tick.get("_original_text"):
+                tick[USER_EDIT_FLAG] = True
+            else:
+                tick.pop(USER_EDIT_FLAG, None)
+                if text == tick.get("_original_text"):
+                    tick.pop("_original_text", None)
             changed += 1
 
     for collection in ("elements", "bars"):
@@ -252,6 +266,7 @@ def sync_edit_to_copies(result: Optional[Dict[str, Any]], item: Dict[str, Any], 
             if not isinstance(element, dict):
                 continue
             _sync_tick(element.get("tick_label"))
+            _sync_tick(element.get("data_label"))
             # Elements can carry every tick label they were matched against.
             for key_name in ("associated_tick_labels", "all_tick_labels"):
                 extra = element.get(key_name)
@@ -298,7 +313,18 @@ def sync_heatmap_axis_label(result: Optional[Dict[str, Any]], section: str,
     changed = 0
     for element in result.get("elements") or []:
         if isinstance(element, dict) and str(element.get(section, "")).strip() == old:
+            orig_key = f"_original_{section}"
+            if orig_key not in element:
+                element[orig_key] = old
             element[section] = new
+            if new != element.get(orig_key):
+                element[USER_EDIT_FLAG] = True
+            else:
+                element.pop(orig_key, None)
+                if not any(
+                    f"_original_{s}" in element for s in ("row_label", "col_label")
+                ):
+                    element.pop(USER_EDIT_FLAG, None)
             changed += 1
     return changed
 
@@ -306,7 +332,8 @@ def sync_heatmap_axis_label(result: Optional[Dict[str, Any]], section: str,
 def sync_edit_to_protocol_rows(result: Optional[Dict[str, Any]], old_text: Optional[str],
                                new_text: str, section: Optional[str] = None) -> int:
     """Keep ``protocol_rows`` in step with an OCR label edit, including rows the user already
-    touched in the Results table.
+    touched in the Results table, and derive row provenance (``review_status='corrected'``,
+    ``correction_count``, ``edit_sources``).
 
     ``merge_context_into_rows`` regenerates untouched rows but, for edited rows, only fills
     *empty* context fields, so a stale ``group`` survives and the protocol-row write-through then
@@ -320,11 +347,16 @@ def sync_edit_to_protocol_rows(result: Optional[Dict[str, Any]], old_text: Optio
         return 0
     old = str(old_text or "").strip()
     new = str(new_text or "").strip()
-    if not old or old == new:
+    if old == new:
         return 0
+    if section in ("row_label", "col_label") and not old:
+        return 0
+    from core.review_state import recompute_row_status, snapshot_row_original
+
     elements = result.get("elements") if isinstance(result.get("elements"), list) else []
     bars = result.get("bars") if isinstance(result.get("bars"), list) else []
     changed = 0
+    any_corrected = False
     for idx, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
@@ -333,11 +365,22 @@ def sync_edit_to_protocol_rows(result: Optional[Dict[str, Any]], old_text: Optio
             # by RowEditService, and the Save write-through copies those back onto the cells, so
             # the mirror must follow too or it silently reverts the OCR edit.
             mirror = "outcome" if section == "row_label" else "group"
-            if str(row.get(section, "")).strip() == old:
-                row[section] = new
-                changed += 1
-            if str(row.get(mirror, "")).strip() == old:
-                row[mirror] = new
+            row_matches = str(row.get(section, "")).strip() == old
+            mirror_matches = str(row.get(mirror, "")).strip() == old
+            if row_matches or mirror_matches:
+                snapshot_row_original(row, extra_keys=(section, mirror))
+                fs = row.get("_field_sources")
+                if not isinstance(fs, dict):
+                    fs = {}
+                    row["_field_sources"] = fs
+                fs[section] = "ocr_edit"
+                if row_matches:
+                    row[section] = new
+                    changed += 1
+                if mirror_matches:
+                    row[mirror] = new
+                if recompute_row_status(row) == "corrected":
+                    any_corrected = True
             continue
         el_idx = row.get("element_index", idx)
         if not isinstance(el_idx, int):
@@ -348,8 +391,18 @@ def sync_edit_to_protocol_rows(result: Optional[Dict[str, Any]], old_text: Optio
             for c in candidates
         )
         if carries_new_tick and str(row.get("group", "")).strip() == old:
+            snapshot_row_original(row, extra_keys=("group",))
+            fs = row.get("_field_sources")
+            if not isinstance(fs, dict):
+                fs = {}
+                row["_field_sources"] = fs
+            fs["group"] = "ocr_edit"
             row["group"] = new
+            if recompute_row_status(row) == "corrected":
+                any_corrected = True
             changed += 1
+    if any_corrected and result.get("review_status") == "reviewed":
+        result["review_status"] = None
     return changed
 
 

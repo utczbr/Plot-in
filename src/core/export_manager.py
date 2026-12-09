@@ -133,6 +133,8 @@ class ExportManager:
                 },
                 "original": r.get("_original"),
                 "review_status": r.get("review_status", "uncorrected"),
+                "correction_count": int(r.get("correction_count", 1) or 1),
+                "edit_sources": str(r.get("edit_sources") or "value_override"),
             }
             for idx, r in enumerate(protocol_rows)
             if isinstance(r, dict)
@@ -277,9 +279,11 @@ class ExportManager:
             
     PROTOCOL_COLUMNS = [
         'source_file', 'page_index', 'chart_type', 'series_id',
-        'group', 'outcome', 'value', 'unit',
+        'group', 'outcome', 'axis', 'value', 'value_x', 'unit',
         'error_bar_type', 'error_bar_value', 'baseline_value',
-        'confidence', 'review_status', 'notes',
+        'percent', 'whisker_low', 'q1', 'median', 'q3', 'whisker_high', 'outliers_str',
+        'row_label', 'col_label',
+        'confidence', 'review_status', 'correction_count', 'edit_sources', 'notes',
     ]
 
     @staticmethod
@@ -288,31 +292,46 @@ class ExportManager:
         filename: str,
         filter_outcome: Optional[str] = None,
         filter_group: Optional[str] = None,
+        columns: Optional[List[str]] = None,
     ) -> bool:
-        """Export protocol rows to CSV with required column ordering."""
+        """Export protocol rows to CSV atomically with required column ordering and CSV injection sanitization."""
+        dest = Path(filename)
+        tmp_path = dest.with_name(f"{dest.name}.tmp")
         try:
-            columns = ExportManager.PROTOCOL_COLUMNS
+            active_columns = list(columns) if columns else list(ExportManager.PROTOCOL_COLUMNS)
             filtered = protocol_rows
             if filter_outcome:
                 filtered = [r for r in filtered if r.get('outcome') == filter_outcome]
             if filter_group:
                 filtered = [r for r in filtered if r.get('group') == filter_group]
 
-            with open(filename, 'w', newline='', encoding='utf-8') as csvfile:
-                writer = csv.DictWriter(csvfile, fieldnames=columns, extrasaction='ignore')
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp_path, 'w', newline='', encoding='utf-8') as csvfile:
+                writer = csv.DictWriter(csvfile, fieldnames=active_columns, extrasaction='ignore')
                 writer.writeheader()
                 for row in filtered:
-                    writer.writerow({k: sanitize_csv_cell(row.get(k, '')) for k in columns})
+                    writer.writerow({
+                        k: sanitize_csv_cell('' if row.get(k) is None else row.get(k, ''))
+                        for k in active_columns
+                    })
+                csvfile.flush()
+                os.fsync(csvfile.fileno())
+            os.replace(tmp_path, dest)
 
             # Post-write schema validation
-            with open(filename, 'r', encoding='utf-8') as vf:
+            with open(dest, 'r', encoding='utf-8') as vf:
                 reader = csv.reader(vf)
                 written_header = next(reader)
-                if written_header != columns:
-                    print(f"Warning: protocol CSV header mismatch: {written_header} != {columns}")
+                if written_header != active_columns:
+                    print(f"Warning: protocol CSV header mismatch: {written_header} != {active_columns}")
                     return False
             return True
         except Exception as e:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
             print(f"Error exporting protocol CSV: {e}")
             return False
 

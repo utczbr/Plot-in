@@ -152,4 +152,4 @@ if !INSTALL_EXIT! NEQ 0 (
     echo.
     pause
 )
-exit /b !INSTALL_EXIT%
+exit /b !INSTALL_EXIT!

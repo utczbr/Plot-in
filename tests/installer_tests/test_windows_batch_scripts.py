@@ -69,13 +69,30 @@ def test_windows_batch_files_have_no_paren_block_hazards(filename: str):
     assert depth == 0, f"{filename} has unclosed '(' block (depth={depth})"
 
 
+@pytest.mark.parametrize("filename", BATCH_FILES)
+def test_windows_batch_files_have_no_mismatched_var_delimiters(filename: str):
+    text = (REPO_ROOT / filename).read_text(encoding="ascii")
+    mismatched_bang_pct = re.findall(r"![A-Za-z_][A-Za-z0-9_]*%", text)
+    mismatched_pct_bang = re.findall(r"%[A-Za-z_][A-Za-z0-9_]*!", text)
+    assert not mismatched_bang_pct, f"{filename} has mismatched !VAR%: {mismatched_bang_pct}"
+    assert not mismatched_pct_bang, f"{filename} has mismatched %VAR!: {mismatched_pct_bang}"
+
+
 def test_run_windows_bat_enables_faulthandler_and_initializes_vcrt():
     text = (REPO_ROOT / "run_windows.bat").read_text(encoding="ascii")
     assert 'set "PYTHONFAULTHANDLER=1"' in text
+    assert 'set "PYTHONUNBUFFERED=1"' in text
     assert 'set "VCRT_VER="' in text
+    assert "-X faulthandler src\\main_modern.py" in text
+    assert "windows_launch.log" in text
+    assert "activate.bat" not in text.lower() or not re.search(r"(?im)^\s*call\b.*activate\.bat", text)
+    assert 'set "VIRTUAL_ENV=!VENV_DIR!"' in text
+    assert 'set "PATH=!VENV_DIR!\\Scripts;!PATH!"' in text
+    assert text.rstrip().endswith("exit /b !APP_EXIT!")
 
 
-def test_install_windows_bat_quotes_cd_directory():
+def test_install_windows_bat_quotes_cd_directory_and_exit():
     text = (REPO_ROOT / "install_windows.bat").read_text(encoding="ascii")
     assert 'cd /d %~dp0' not in text
     assert ('cd /d "%~dp0"' in text) or ('cd /d "%SCRIPT_DIR%"' in text)
+    assert text.rstrip().endswith("exit /b !INSTALL_EXIT!")

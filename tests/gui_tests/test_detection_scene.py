@@ -268,3 +268,133 @@ def test_load_image_drops_selected_pie_slice_group():
     scene.set_detections({'slice': [{'xyxy': [100, 100, 150, 150], 'conf': 0.9, 'keypoints': kps}]})
 
     assert scene._selected_slice_group is None
+
+
+class TestSmallErrorBarEditing:
+    """Tests for 2 px (internal) / 4 px (end-to-end) error_bar box limits in GUI."""
+
+    def test_resize_clamp_allows_2px_for_error_bar_but_keeps_5px_for_bar(self):
+        from PyQt6.QtCore import QPointF
+
+        class _FakeMoveEvent:
+            def __init__(self, scene_pos):
+                self._scene_pos = scene_pos
+                self.accepted = False
+
+            def scenePos(self):
+                return self._scene_pos
+
+            def accept(self):
+                self.accepted = True
+
+        # Standalone error_bar item: shrinks down to 2x2 px
+        eb = EditableRectItem([50.0, 50.0, 70.0, 70.0], "error_bar", {"xyxy": [50.0, 50.0, 70.0, 70.0]})
+        eb.set_editor_mode(EditorMode.EDIT_BOXES)
+
+        eb._is_resizing = True
+        eb._resize_edges = "bottom"
+        eb._drag_start_pos = QPointF(70.0, 70.0)
+        eb._drag_start_rect = eb.rect()
+        eb._drag_start_item_pos = eb.pos()
+        eb.mouseMoveEvent(_FakeMoveEvent(QPointF(70.0, 51.0)))  # try shrinking height to 1 px
+        assert eb.rect().height() == pytest.approx(2.0)
+
+        eb.mouseMoveEvent(_FakeMoveEvent(QPointF(70.0, 54.0)))  # shrink height to 4 px
+        assert eb.rect().height() == pytest.approx(4.0)
+
+        eb._resize_edges = "right"
+        eb._drag_start_rect = eb.rect()
+        eb.mouseMoveEvent(_FakeMoveEvent(QPointF(51.0, 54.0)))  # try shrinking width to 1 px
+        assert eb.rect().width() == pytest.approx(2.0)
+
+        # Attached inside DetectionScene with loaded pixmap
+        scene = DetectionScene()
+        scene.load_image(_make_pixmap(400, 300))
+        eb_in_scene = EditableRectItem([50.0, 50.0, 70.0, 70.0], "error_bar", {"xyxy": [50.0, 50.0, 70.0, 70.0]})
+        scene.add_rect_item(eb_in_scene)
+        eb_in_scene.set_editor_mode(EditorMode.EDIT_BOXES)
+        eb_in_scene._is_resizing = True
+        eb_in_scene._resize_edges = "top"
+        eb_in_scene._drag_start_pos = QPointF(50.0, 50.0)
+        eb_in_scene._drag_start_rect = eb_in_scene.rect()
+        eb_in_scene._drag_start_item_pos = eb_in_scene.pos()
+        eb_in_scene.mouseMoveEvent(_FakeMoveEvent(QPointF(50.0, 69.0)))
+        assert eb_in_scene.rect().height() == pytest.approx(2.0)
+
+        # Regular 'bar' item still clamps at 5 px
+        bar = EditableRectItem([50.0, 50.0, 70.0, 70.0], "bar", {"xyxy": [50.0, 50.0, 70.0, 70.0]})
+        bar.set_editor_mode(EditorMode.EDIT_BOXES)
+        bar._is_resizing = True
+        bar._resize_edges = "bottom"
+        bar._drag_start_pos = QPointF(70.0, 70.0)
+        bar._drag_start_rect = bar.rect()
+        bar._drag_start_item_pos = bar.pos()
+        bar.mouseMoveEvent(_FakeMoveEvent(QPointF(70.0, 51.0)))
+        assert bar.rect().height() == pytest.approx(5.0)
+
+    @pytest.mark.parametrize("w,h", [(4.0, 4.0), (2.0, 4.0)])
+    def test_get_resize_edges_on_tiny_error_bar(self, w, h):
+        from PyQt6.QtCore import QPointF
+
+        eb = EditableRectItem([10.0, 10.0, 10.0 + w, 10.0 + h], "error_bar", {"xyxy": [10.0, 10.0, 10.0 + w, 10.0 + h]})
+        eb.set_editor_mode(EditorMode.EDIT_BOXES)
+
+        assert eb._get_resize_edges(QPointF(w / 2.0, 0.05)) == "top"
+        assert eb._get_resize_edges(QPointF(w / 2.0, h - 0.05)) == "bottom"
+        assert eb._get_resize_edges(QPointF(0.05, h / 2.0)) == "left"
+        assert eb._get_resize_edges(QPointF(w - 0.05, h / 2.0)) == "right"
+        assert eb._get_resize_edges(QPointF(w / 2.0, h / 2.0)) == ""
+
+    def test_create_box_allows_small_error_bar_and_keeps_bar_threshold(self):
+        from PyQt6.QtCore import QPoint, QPointF, QRect, QEvent
+        from PyQt6.QtGui import QMouseEvent
+        from PyQt6.QtWidgets import QRubberBand
+
+        scene = DetectionScene()
+        scene.load_image(_make_pixmap(400, 300))
+        view = DetectionCanvasView(scene)
+        view.resize(400, 300)
+        view.reset_zoom()
+        view.show()
+        view.set_mode(EditorMode.CREATE_BOX)
+
+        created = []
+        scene.item_created.connect(lambda cls_name, xyxy: created.append((cls_name, xyxy)))
+
+        def _simulate_release(top_left: QPoint, bottom_right: QPoint):
+            if view._rubber_band is None:
+                view._rubber_band = QRubberBand(QRubberBand.Shape.Rectangle, view)
+            view._rubber_band.setGeometry(QRect(top_left, bottom_right))
+            view._rubber_band.show()
+            ev = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(bottom_right),
+                QPointF(bottom_right),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            view.mouseReleaseEvent(ev)
+
+        try:
+            # 2x4 and 4x4 error_bar boxes succeed
+            view.set_create_class("error_bar")
+            _simulate_release(QPoint(100, 100), QPoint(102, 104))
+            _simulate_release(QPoint(120, 120), QPoint(124, 124))
+            assert len(created) == 2
+            assert created[0][0] == "error_bar"
+            assert created[0][1][2] - created[0][1][0] == pytest.approx(2.0)
+            assert created[0][1][3] - created[0][1][1] == pytest.approx(4.0)
+            assert created[1][1][2] - created[1][1][0] == pytest.approx(4.0)
+            assert created[1][1][3] - created[1][1][1] == pytest.approx(4.0)
+
+            # < 2 px error_bar is rejected
+            _simulate_release(QPoint(150, 150), QPoint(151, 154))
+            assert len(created) == 2
+
+            # 4x4 'bar' (QRect width=5, height=5, not > 5) is still rejected
+            view.set_create_class("bar")
+            _simulate_release(QPoint(180, 180), QPoint(184, 184))
+            assert len(created) == 2
+        finally:
+            view.close()

@@ -300,9 +300,15 @@ class ReviewSession(QObject):
 
         filtered = [r for r in rows if isinstance(r, dict)]
         if outcome_filter != "All":
-            filtered = [r for r in filtered if r.get("outcome") == outcome_filter]
+            filtered = [
+                r for r in filtered
+                if r.get("outcome") not in (None, "") and str(r.get("outcome")) == outcome_filter
+            ]
         if group_filter != "All":
-            filtered = [r for r in filtered if r.get("group") == group_filter]
+            filtered = [
+                r for r in filtered
+                if r.get("group") not in (None, "") and str(r.get("group")) == group_filter
+            ]
         if status_filter != "All":
             filtered = [r for r in filtered if r.get("review_status") == status_filter]
         return filtered

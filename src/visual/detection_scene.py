@@ -192,6 +192,13 @@ class EditableRectItem(QGraphicsRectItem):
     _HANDLE_SIZE_SCALE_FACTOR = 0.06
     _EDGE_TOLERANCE_HANDLE_MULTIPLIER = 1.25
     _MAX_EDGE_TOLERANCE = 10.0
+    _DEFAULT_MIN_BOX_SIZE = 5.0
+    _ERROR_BAR_MIN_BOX_SIZE = 2.0
+
+    def _min_box_size(self) -> float:
+        if self.class_name == "error_bar":
+            return self._ERROR_BAR_MIN_BOX_SIZE
+        return self._DEFAULT_MIN_BOX_SIZE
 
     def _handle_size(self) -> float:
         rect = self.rect()
@@ -205,7 +212,7 @@ class EditableRectItem(QGraphicsRectItem):
     def _get_resize_edges(self, pos: QPointF) -> str:
         if self._mode != EditorMode.EDIT_BOXES:
             return ""
-        edge_tolerance = max(
+        base_tolerance = max(
             self._MIN_HANDLE_SIZE,
             min(
                 self._handle_size() * self._EDGE_TOLERANCE_HANDLE_MULTIPLIER,
@@ -213,15 +220,17 @@ class EditableRectItem(QGraphicsRectItem):
             ),
         )
         rect = self.rect()
+        tol_y = min(base_tolerance, rect.height() * 0.35) if rect.height() > 0 else base_tolerance
+        tol_x = min(base_tolerance, rect.width() * 0.35) if rect.width() > 0 else base_tolerance
         edges = ""
-        if abs(pos.y() - rect.top()) <= edge_tolerance:
-            edges += "top"
-        elif abs(pos.y() - rect.bottom()) <= edge_tolerance:
-            edges += "bottom"
-        if abs(pos.x() - rect.left()) <= edge_tolerance:
-            edges += "left"
-        elif abs(pos.x() - rect.right()) <= edge_tolerance:
-            edges += "right"
+        dist_top = abs(pos.y() - rect.top())
+        dist_bottom = abs(pos.y() - rect.bottom())
+        if dist_top <= tol_y or dist_bottom <= tol_y:
+            edges += "top" if dist_top <= dist_bottom else "bottom"
+        dist_left = abs(pos.x() - rect.left())
+        dist_right = abs(pos.x() - rect.right())
+        if dist_left <= tol_x or dist_right <= tol_x:
+            edges += "left" if dist_left <= dist_right else "right"
         return edges
 
     def paint(self, painter, option, widget=None) -> None:
@@ -303,16 +312,17 @@ class EditableRectItem(QGraphicsRectItem):
         if self._is_resizing:
             delta = event.scenePos() - self._drag_start_pos
             new_rect = QRectF(self._drag_start_rect)
-            
+            min_size = self._min_box_size()
+
             if "left" in self._resize_edges:
-                new_rect.setLeft(min(new_rect.right() - 5, new_rect.left() + delta.x()))
+                new_rect.setLeft(min(new_rect.right() - min_size, new_rect.left() + delta.x()))
             elif "right" in self._resize_edges:
-                new_rect.setRight(max(new_rect.left() + 5, new_rect.right() + delta.x()))
-                
+                new_rect.setRight(max(new_rect.left() + min_size, new_rect.right() + delta.x()))
+
             if "top" in self._resize_edges:
-                new_rect.setTop(min(new_rect.bottom() - 5, new_rect.top() + delta.y()))
+                new_rect.setTop(min(new_rect.bottom() - min_size, new_rect.top() + delta.y()))
             elif "bottom" in self._resize_edges:
-                new_rect.setBottom(max(new_rect.top() + 5, new_rect.bottom() + delta.y()))
+                new_rect.setBottom(max(new_rect.top() + min_size, new_rect.bottom() + delta.y()))
                 
             # Clamp to image bounds
             if self.scene():
@@ -1515,6 +1525,7 @@ class DetectionCanvasView(QGraphicsView):
     ZOOM_MIN = 0.1
     ZOOM_MAX = 10.0
     ZOOM_STEP = 1.15
+    _ERROR_BAR_MIN_CREATE_SCENE_SIZE = 2.0
 
     # Signal emitted when user clicks on an item in VIEW mode
     bbox_clicked = pyqtSignal(str, list)  # class_name, xyxy
@@ -1831,24 +1842,41 @@ class DetectionCanvasView(QGraphicsView):
         elif event.button() == Qt.MouseButton.LeftButton and self._mode == EditorMode.CREATE_BOX:
             if self._rubber_band and self._rubber_band.isVisible():
                 self._rubber_band.hide()
-                
+
                 # Convert screen rect to scene coordinates
                 rect = self._rubber_band.geometry()
-                if rect.width() > 5 and rect.height() > 5:
-                    top_left = self.mapToScene(rect.topLeft())
-                    bottom_right = self.mapToScene(rect.bottomRight())
-                    
-                    xyxy = [top_left.x(), top_left.y(), bottom_right.x(), bottom_right.y()]
-                    
+                create_cls = self._create_class_name
+                if not create_cls and hasattr(self._det_scene, "get_available_classes"):
+                    avail = self._det_scene.get_available_classes()
+                    if avail:
+                        create_cls = avail[0]
+                resolved_cls = create_cls or "bar"
+
+                top_left = self.mapToScene(rect.topLeft())
+                bottom_right = self.mapToScene(rect.bottomRight())
+                scene_w = abs(bottom_right.x() - top_left.x())
+                scene_h = abs(bottom_right.y() - top_left.y())
+
+                if resolved_cls == "error_bar":
+                    is_valid_size = (
+                        scene_w >= self._ERROR_BAR_MIN_CREATE_SCENE_SIZE
+                        and scene_h >= self._ERROR_BAR_MIN_CREATE_SCENE_SIZE
+                    )
+                else:
+                    is_valid_size = rect.width() > 5 and rect.height() > 5
+
+                if is_valid_size:
+                    xyxy = [
+                        min(top_left.x(), bottom_right.x()),
+                        min(top_left.y(), bottom_right.y()),
+                        max(top_left.x(), bottom_right.x()),
+                        max(top_left.y(), bottom_right.y()),
+                    ]
+
                     # Emit to scene
                     if hasattr(self._det_scene, "item_created"):
-                        create_cls = self._create_class_name
-                        if not create_cls and hasattr(self._det_scene, "get_available_classes"):
-                            avail = self._det_scene.get_available_classes()
-                            if avail:
-                                create_cls = avail[0]
-                        self._det_scene.item_created.emit(create_cls or "bar", xyxy)
-                
+                        self._det_scene.item_created.emit(resolved_cls, xyxy)
+
                 event.accept()
                 return
         elif event.button() == Qt.MouseButton.LeftButton and self._mode == EditorMode.EDIT_BOXES:

@@ -7,7 +7,10 @@ import logging
 
 class ErrorBarValidator:
     """Validate error bar associations with confidence scoring."""
-    
+
+    MIN_ERROR_BAR_SPAN_PX = 2.0  # Allows small error bars down to 2 px (internal) / 4 px (end-to-end)
+    MAX_SIZE_RATIO = 1.5
+
     def __init__(self):
         self.logger = logging.getLogger(__name__)
     
@@ -81,7 +84,8 @@ class ErrorBarValidator:
         """
         Check if error bar height/width is reasonable relative to bar size.
         
-        Typical error bars are 5-100% of bar dimension.
+        Typical error bars are at least MIN_ERROR_BAR_SPAN_PX (2 px) and at most
+        150% of bar dimension.
         
         Returns:
             (is_valid, size_ratio, reason)
@@ -90,27 +94,19 @@ class ErrorBarValidator:
         bx1, by1, bx2, by2 = bar_bbox
         
         if orientation == 'vertical':
-            error_bar_height = abs(eby2 - eby1)
-            bar_height = abs(by2 - by1)
-            size_ratio = error_bar_height / (bar_height + 1e-6)
-            
-            if 0.02 <= size_ratio <= 1.5:
-                return True, size_ratio, f"Reasonable size ({size_ratio*100:.1f}% of bar)"
-            elif size_ratio > 1.5:
-                return False, size_ratio, f"Too large ({size_ratio*100:.1f}% of bar)"
-            else:
-                return False, size_ratio, f"Too small ({size_ratio*100:.1f}% of bar)"
+            error_bar_span = abs(eby2 - eby1)
+            bar_span = abs(by2 - by1)
         else:
-            error_bar_width = abs(ebx2 - ebx1)
-            bar_width = abs(bx2 - bx1)
-            size_ratio = error_bar_width / (bar_width + 1e-6)
-            
-            if 0.02 <= size_ratio <= 1.5:
-                return True, size_ratio, f"Reasonable size ({size_ratio*100:.1f}% of bar)"
-            elif size_ratio > 1.5:
-                return False, size_ratio, f"Too large ({size_ratio*100:.1f}% of bar)"
-            else:
-                return False, size_ratio, f"Too small ({size_ratio*100:.1f}% of bar)"
+            error_bar_span = abs(ebx2 - ebx1)
+            bar_span = abs(bx2 - bx1)
+
+        size_ratio = error_bar_span / (bar_span + 1e-6)
+        if error_bar_span < self.MIN_ERROR_BAR_SPAN_PX:
+            return False, size_ratio, f"Too small ({error_bar_span:.1f}px < {self.MIN_ERROR_BAR_SPAN_PX:.0f}px min)"
+        elif size_ratio > self.MAX_SIZE_RATIO:
+            return False, size_ratio, f"Too large ({size_ratio*100:.1f}% of bar)"
+        else:
+            return True, size_ratio, f"Reasonable size ({error_bar_span:.1f}px, {size_ratio*100:.1f}% of bar)"
     
     def compute_confidence_score(
         self,
@@ -127,9 +123,23 @@ class ErrorBarValidator:
         eb_bbox = error_bar['xyxy']
         bar_bbox = bar['xyxy']
         
-        # Validate aspect ratio
+        # Validate aspect ratio (allow short error bars with T-caps)
         aspect_ratio = self.compute_aspect_ratio(eb_bbox, orientation)
-        aspect_valid = aspect_ratio > 1.0  # Elongated in error bar axis
+        if orientation == 'vertical':
+            eb_span = abs(eb_bbox[3] - eb_bbox[1])
+            eb_cross = abs(eb_bbox[2] - eb_bbox[0])
+            bar_cross = abs(bar_bbox[2] - bar_bbox[0])
+        else:
+            eb_span = abs(eb_bbox[2] - eb_bbox[0])
+            eb_cross = abs(eb_bbox[3] - eb_bbox[1])
+            bar_cross = abs(bar_bbox[3] - bar_bbox[1])
+
+        is_short_capped = (
+            self.MIN_ERROR_BAR_SPAN_PX <= eb_span <= 16.0
+            and eb_cross <= max(bar_cross * 1.2, 20.0)
+            and aspect_ratio >= 0.15
+        )
+        aspect_valid = (aspect_ratio >= 1.0) or is_short_capped
         aspect_score = min(1.0, aspect_ratio / 3.0)  # Normalize to [0, 1]
         
         # Validate orientation alignment
@@ -201,6 +211,14 @@ class ErrorBarValidator:
             max_dist = max(bar_span * 1.5, 40.0)
 
             for eb_idx, eb in enumerate(error_bars):
+                eb_span = (
+                    abs(eb['xyxy'][3] - eb['xyxy'][1])
+                    if orientation == 'vertical'
+                    else abs(eb['xyxy'][2] - eb['xyxy'][0])
+                )
+                if eb_span < self.MIN_ERROR_BAR_SPAN_PX:
+                    continue
+
                 eb_cx = (eb['xyxy'][0] + eb['xyxy'][2]) / 2.0
                 eb_cy = (eb['xyxy'][1] + eb['xyxy'][3]) / 2.0
                 distance = abs(eb_cx - bar_cx) if orientation == 'vertical' else abs(eb_cy - bar_cy)

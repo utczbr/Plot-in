@@ -3241,29 +3241,71 @@ Click to configure advanced options."""
         self._apply_protocol_filters()
         self._sync_accumulated_table_ui()
 
-    def _refresh_filter_combos(self):
+    def _refresh_filter_combos(self, preserve_selection: bool = False):
         """
         Refresh protocol filter comboboxes with unique outcome/group values.
         Uses safe_combo_populate to prevent macOS NSRangeException with empty lists.
         """
         session = getattr(self, 'session', None)
-        if session is not None:
-            session.reset_filters()
-
-        if hasattr(self, 'proto_status_combo'):
-            self.proto_status_combo.blockSignals(True)
-            self.proto_status_combo.setCurrentIndex(0)
-            self.proto_status_combo.blockSignals(False)
-
         rows = (self.current_analysis_result or {}).get('protocol_rows', [])
-        outcomes = sorted({r.get('outcome', '') for r in rows} - {''})
-        groups = sorted({r.get('group', '') for r in rows} - {''})
+        outcomes = sorted({
+            str(r.get('outcome')) for r in rows
+            if isinstance(r, dict) and r.get('outcome') not in (None, '')
+        })
+        groups = sorted({
+            str(r.get('group')) for r in rows
+            if isinstance(r, dict) and r.get('group') not in (None, '')
+        })
+
+        stale_filter = False
+        if preserve_selection:
+            if session is not None:
+                cur_outcome = session.filters.get("outcome", "All")
+                cur_group = session.filters.get("group", "All")
+                if cur_outcome != "All" and cur_outcome not in outcomes:
+                    session.set_filter("outcome", "All")
+                if cur_group != "All" and cur_group not in groups:
+                    session.set_filter("group", "All")
+            else:
+                cur_outcome = (
+                    self.proto_outcome_combo.currentText()
+                    if hasattr(self, 'proto_outcome_combo') and self.proto_outcome_combo.count() > 0
+                    else "All"
+                )
+                cur_group = (
+                    self.proto_group_combo.currentText()
+                    if hasattr(self, 'proto_group_combo') and self.proto_group_combo.count() > 0
+                    else "All"
+                )
+                if (cur_outcome != "All" and cur_outcome not in outcomes) or (
+                    cur_group != "All" and cur_group not in groups
+                ):
+                    stale_filter = True
+        else:
+            if session is not None:
+                session.reset_filters()
+
+            if hasattr(self, 'proto_status_combo'):
+                self.proto_status_combo.blockSignals(True)
+                self.proto_status_combo.setCurrentIndex(0)
+                self.proto_status_combo.blockSignals(False)
 
         # Use safe_combo_populate to prevent macOS crash on empty list
         if hasattr(self, 'proto_outcome_combo'):
-            safe_combo_populate(self.proto_outcome_combo, ["All"] + outcomes)
+            safe_combo_populate(
+                self.proto_outcome_combo,
+                ["All"] + outcomes,
+                retain_selection=preserve_selection,
+            )
         if hasattr(self, 'proto_group_combo'):
-            safe_combo_populate(self.proto_group_combo, ["All"] + groups)
+            safe_combo_populate(
+                self.proto_group_combo,
+                ["All"] + groups,
+                retain_selection=preserve_selection,
+            )
+
+        if preserve_selection and session is None and stale_filter:
+            self._apply_protocol_filters()
 
     def _apply_protocol_filters(self):
         session = getattr(self, 'session', None)
@@ -3277,9 +3319,15 @@ Click to configure advanced options."""
 
             filtered = rows
             if outcome_filter != "All":
-                filtered = [r for r in filtered if r.get('outcome') == outcome_filter]
+                filtered = [
+                    r for r in filtered
+                    if r.get('outcome') not in (None, '') and str(r.get('outcome')) == outcome_filter
+                ]
             if group_filter != "All":
-                filtered = [r for r in filtered if r.get('group') == group_filter]
+                filtered = [
+                    r for r in filtered
+                    if r.get('group') not in (None, '') and str(r.get('group')) == group_filter
+                ]
             if status_filter != "All":
                 filtered = [r for r in filtered if r.get('review_status') == status_filter]
         self._render_protocol_table(filtered)
@@ -3681,6 +3729,12 @@ Click to configure advanced options."""
         self.current_analysis_result["data_tab_model"] = build_data_tab_model(self.current_analysis_result)
         if hasattr(self, "data_table"):
             self._populate_data_tab()
+        refresh_combos = getattr(self, "_refresh_filter_combos", None)
+        if callable(refresh_combos):
+            try:
+                refresh_combos(preserve_selection=True)
+            except TypeError:
+                refresh_combos()
         self._sync_accumulated_table_ui()
 
     def _load_context_file(self):

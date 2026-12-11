@@ -188,3 +188,158 @@ def test_macos_async_combo_race_guard(offscreen_window, monkeypatch):
     # Combos and table are consistent
     assert offscreen_window.proto_status_combo.currentIndex() == 0
     assert offscreen_window.protocol_table.rowCount() == 2
+
+
+def test_filter_combos_refresh_after_results_label_edits_and_undo_redo(offscreen_window):
+    """Editing group/outcome in Results table updates filter dropdowns and supports filtering."""
+    rows = [
+        {
+            "_uid": "u1",
+            "element_index": 0,
+            "chart_type": "bar",
+            "outcome": "OldLeg1",
+            "group": "Cntrl",
+            "review_status": "auto",
+            "value": 10.0,
+        },
+        {
+            "_uid": "u2",
+            "element_index": 1,
+            "chart_type": "bar",
+            "outcome": "OldLeg2",
+            "group": "Treat",
+            "review_status": "auto",
+            "value": 20.0,
+        },
+    ]
+    offscreen_window.current_analysis_result = {
+        "chart_type": "bar",
+        "elements": [{"xyxy": [0, 0, 10, 10]}, {"xyxy": [20, 0, 30, 10]}],
+        "bars": [{"xyxy": [0, 0, 10, 10]}, {"xyxy": [20, 0, 30, 10]}],
+        "protocol_rows": rows,
+    }
+    offscreen_window._populate_protocol_tab()
+
+    from core.protocol_row_builder import get_protocol_columns
+
+    cols = [c[0] for c in get_protocol_columns("bar", offscreen_window.current_analysis_result)]
+    group_col = cols.index("group")
+    outcome_col = cols.index("outcome")
+
+    # Edit row 0 group 'Cntrl' -> 'Control'
+    offscreen_window.protocol_table.item(0, group_col).setText("Control")
+    QApplication.processEvents()
+
+    group_items = [
+        offscreen_window.proto_group_combo.itemText(i)
+        for i in range(offscreen_window.proto_group_combo.count())
+    ]
+    assert "Cntrl" not in group_items
+    assert "Control" in group_items
+    assert "Treat" in group_items
+
+    # Edit row 0 outcome 'OldLeg1' -> 'Serum'
+    offscreen_window.protocol_table.item(0, outcome_col).setText("Serum")
+    QApplication.processEvents()
+
+    outcome_items = [
+        offscreen_window.proto_outcome_combo.itemText(i)
+        for i in range(offscreen_window.proto_outcome_combo.count())
+    ]
+    assert "OldLeg1" not in outcome_items
+    assert "Serum" in outcome_items
+
+    # Filtering by newly corrected labels works
+    offscreen_window.proto_group_combo.setCurrentText("Control")
+    assert offscreen_window.protocol_table.rowCount() == 1
+    assert offscreen_window.protocol_table.item(0, group_col).text() == "Control"
+
+    offscreen_window.proto_group_combo.setCurrentText("All")
+    offscreen_window.proto_outcome_combo.setCurrentText("Serum")
+    assert offscreen_window.protocol_table.rowCount() == 1
+    assert offscreen_window.protocol_table.item(0, outcome_col).text() == "Serum"
+    offscreen_window.proto_outcome_combo.setCurrentText("All")
+
+    # Undo restores 'OldLeg1' in outcome combo; Redo puts 'Serum' back
+    offscreen_window.session.undo_stack.undo()
+    QApplication.processEvents()
+    outcome_items_undo = [
+        offscreen_window.proto_outcome_combo.itemText(i)
+        for i in range(offscreen_window.proto_outcome_combo.count())
+    ]
+    assert "OldLeg1" in outcome_items_undo
+    assert "Serum" not in outcome_items_undo
+
+    offscreen_window.session.undo_stack.redo()
+    QApplication.processEvents()
+    outcome_items_redo = [
+        offscreen_window.proto_outcome_combo.itemText(i)
+        for i in range(offscreen_window.proto_outcome_combo.count())
+    ]
+    assert "Serum" in outcome_items_redo
+    assert "OldLeg1" not in outcome_items_redo
+
+    # Batch edit (e.g. Paste / Fill-Down) also updates filter combos
+    offscreen_window._on_protocol_batch_changes_requested(
+        [(1, group_col, "Treat", "Control")],
+        "Fill Down",
+    )
+    QApplication.processEvents()
+    group_items_batch = [
+        offscreen_window.proto_group_combo.itemText(i)
+        for i in range(offscreen_window.proto_group_combo.count())
+    ]
+    assert group_items_batch == ["All", "Control"]
+
+
+def test_editing_last_row_matching_active_filter_resets_stale_filter(offscreen_window):
+    """If the last row matching an active group/outcome filter is renamed, reset that filter to All."""
+    rows = [
+        {
+            "_uid": "u1",
+            "element_index": 0,
+            "chart_type": "bar",
+            "outcome": "LegA",
+            "group": "StaleOCR",
+            "review_status": "auto",
+            "value": 5.0,
+        },
+        {
+            "_uid": "u2",
+            "element_index": 1,
+            "chart_type": "bar",
+            "outcome": "LegB",
+            "group": "OtherGrp",
+            "review_status": "auto",
+            "value": 8.0,
+        },
+    ]
+    offscreen_window.current_analysis_result = {
+        "chart_type": "bar",
+        "elements": [{"xyxy": [0, 0, 10, 10]}, {"xyxy": [20, 0, 30, 10]}],
+        "bars": [{"xyxy": [0, 0, 10, 10]}, {"xyxy": [20, 0, 30, 10]}],
+        "protocol_rows": rows,
+    }
+    offscreen_window._populate_protocol_tab()
+
+    from core.protocol_row_builder import get_protocol_columns
+
+    cols = [c[0] for c in get_protocol_columns("bar", offscreen_window.current_analysis_result)]
+    group_col = cols.index("group")
+
+    offscreen_window.proto_group_combo.setCurrentText("StaleOCR")
+    assert offscreen_window.protocol_table.rowCount() == 1
+
+    # Rename the only row matching 'StaleOCR'
+    offscreen_window.protocol_table.item(0, group_col).setText("CleanName")
+    QApplication.processEvents()
+
+    assert offscreen_window.session.filters["group"] == "All"
+    assert offscreen_window.proto_group_combo.currentText() == "All"
+    assert offscreen_window.protocol_table.rowCount() == 2
+    group_items = [
+        offscreen_window.proto_group_combo.itemText(i)
+        for i in range(offscreen_window.proto_group_combo.count())
+    ]
+    assert "StaleOCR" not in group_items
+    assert "CleanName" in group_items

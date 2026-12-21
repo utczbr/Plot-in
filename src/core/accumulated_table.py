@@ -338,6 +338,63 @@ def upsert_image_to_accumulated_table(
     }
 
 
+def remove_image_from_accumulated_table(
+    output_dir: Union[str, Path],
+    result_or_key: Union[Dict[str, Any], str],
+    *,
+    stem: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Remove an image's entry from the accumulated manifest (e.g. when split into child panels)
+    and atomically regenerate ``accumulated_protocol.csv``.
+    """
+    out_dir = Path(output_dir)
+    manifest_path = out_dir / ACCUMULATED_MANIFEST_FILENAME
+    if not manifest_path.is_file():
+        return {"status": "not_found", "removed": False, "total_table_rows": 0}
+
+    manifest = load_accumulated_manifest(out_dir)
+    entries = manifest.setdefault("entries", {})
+    if isinstance(result_or_key, dict):
+        img_key = resolve_image_key(result_or_key, stem=stem)
+    else:
+        img_key = str(stem or result_or_key).strip()
+
+    if img_key not in entries:
+        return {
+            "status": "not_found",
+            "image_key": img_key,
+            "removed": False,
+            "total_table_rows": sum(
+                len(e.get("rows") or []) for e in entries.values() if isinstance(e, dict)
+            ),
+        }
+
+    entries.pop(img_key, None)
+    columns = list(ExportManager.PROTOCOL_COLUMNS)
+    all_rows: List[Dict[str, Any]] = []
+    for entry in entries.values():
+        if isinstance(entry, dict) and isinstance(entry.get("rows"), list):
+            all_rows.extend(r for r in entry["rows"] if isinstance(r, dict))
+
+    default_csv_path = out_dir / ACCUMULATED_CSV_FILENAME
+    if not ExportManager.export_protocol_csv(all_rows, str(default_csv_path), columns=columns):
+        raise RuntimeError(f"Failed to regenerate accumulated CSV at {default_csv_path}")
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    manifest["csv_sha256"] = compute_file_sha256(default_csv_path)
+    manifest["updated_at"] = now_iso
+    atomic_write_json(manifest_path, manifest, compact=False, indent=2)
+
+    return {
+        "status": "removed",
+        "image_key": img_key,
+        "removed": True,
+        "total_table_rows": len(all_rows),
+        "csv_path": str(default_csv_path),
+        "manifest_path": str(manifest_path),
+    }
+
+
 def add_all_reviewed_to_accumulated_table(
     output_dir: Union[str, Path],
     context: Optional[Dict[str, Any]] = None,
@@ -358,6 +415,8 @@ def add_all_reviewed_to_accumulated_table(
         except Exception:
             continue
         if not isinstance(res, dict):
+            continue
+        if res.get("excluded_from_export") or res.get("split_into_panels"):
             continue
         if res.get("review_status") != "reviewed" and derive_image_state(res) != "reviewed":
             continue

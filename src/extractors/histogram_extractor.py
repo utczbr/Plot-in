@@ -110,9 +110,7 @@ class HistogramExtractor:
                     value_coord = y1 if abs(y1 - baseline_coord) > abs(y2 - baseline_coord) else y2
                     pixel_dimension = abs(value_coord - baseline_coord)
                     try:
-                        value_at_end = float(scale_model(value_coord))
-                        value_at_baseline = float(scale_model(baseline_coord))
-                        estimated_value = value_at_end - value_at_baseline
+                        estimated_value = float(scale_model(value_coord))
                     except Exception as e:
                         logging.warning(f"Scale model failed for vertical bar in histogram: {e}")
                         # Fallback respects direction: smaller y is a larger value
@@ -123,9 +121,7 @@ class HistogramExtractor:
                     pixel_dimension = abs(value_coord - baseline_coord)
                     model = x_scale_model if x_scale_model is not None else scale_model
                     try:
-                        value_at_end = float(model(value_coord))
-                        value_at_baseline = float(model(baseline_coord))
-                        estimated_value = value_at_end - value_at_baseline
+                        estimated_value = float(model(value_coord))
                     except Exception as e:
                         logging.warning(f"Scale model failed for horizontal bar in histogram: {e}")
                         # Fallback respects direction: larger x is a larger value

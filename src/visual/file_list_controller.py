@@ -887,6 +887,21 @@ class FileListCacheMixin:
             return
 
         self.update_status(f"📂 Loaded cached result: {os.path.basename(image_path)}")
+        if (
+            isinstance(self.current_analysis_result, dict)
+            and (
+                self.current_analysis_result.get("excluded_from_export")
+                or self.current_analysis_result.get("split_into_panels")
+            )
+            and hasattr(self, "file_list_model")
+            and self.file_list_model is not None
+        ):
+            panels = self.current_analysis_result.get("split_into_panels") or []
+            self.file_list_model.mark_file_split(
+                image_path,
+                panel_count=len(panels) if isinstance(panels, list) else 0,
+                excluded=True,
+            )
         self._update_ui_with_results()
         self.update_displayed_image()
         self._setup_navigation_controls()

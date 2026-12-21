@@ -50,6 +50,7 @@ class WeightedChartClassifier:
     DEFAULT_FUSION_THRESHOLD: float = 0.35
 
     _cache: Dict[str, Tuple[List[Tuple[str, float]], float, Dict[str, float]]] = {}
+    _panel_cache: Dict[str, List[Dict[str, Any]]] = {}
     _cache_lock = threading.Lock()
 
     @classmethod
@@ -57,6 +58,7 @@ class WeightedChartClassifier:
         """Clear the in-memory classification cache."""
         with cls._cache_lock:
             cls._cache.clear()
+            cls._panel_cache.clear()
 
     @classmethod
     def set_cached_result(cls, key: Union[str, Path], types: List[str], conf: float):
@@ -71,6 +73,7 @@ class WeightedChartClassifier:
     def __init__(self, models_manager: Any, infer_func: Optional[Any] = None):
         self.models_manager = models_manager
         self.infer_func = infer_func
+        self.last_detected_panels: List[Dict[str, Any]] = []
 
     def classify_image(
         self,
@@ -96,13 +99,16 @@ class WeightedChartClassifier:
         Returns (top-k chart type strings, top confidence score).
         """
         # ── 0. Cache Lookup ──────────────────────────────────────────────────
+        self.last_detected_panels = []
         cache_key = str(Path(image_path).resolve()) if image_path is not None else None
         threshold = self._resolve_setting(advanced_settings, ('fusion_threshold',), self.DEFAULT_FUSION_THRESHOLD)
 
         if cache_key is not None:
             with self._cache_lock:
                 cached = self._cache.get(cache_key)
+                cached_panels = self._panel_cache.get(cache_key)
             if cached is not None:
+                self.last_detected_panels = list(cached_panels) if cached_panels else []
                 sorted_types, top_score, norm_weights = cached
                 if top_score < threshold or not sorted_types:
                     logger.debug("Ensemble cache hit for %s: 'unknown' (score=%.2f)", cache_key, top_score)
@@ -148,6 +154,18 @@ class WeightedChartClassifier:
                     input_size=(640, 640), model_output_type='yolo_nms',
                 )
                 if det_results:
+                    try:
+                        from core.panel_splitter import propose_panels_from_detections
+                        self.last_detected_panels = propose_panels_from_detections(
+                            det_results,
+                            img.shape,
+                            conf_threshold=0.25,
+                            padding=16,
+                            class_map=CLASS_MAP_TYPE_DETECT,
+                        )
+                    except Exception:
+                        self.last_detected_panels = []
+
                     sorted_dets = sorted(det_results, key=lambda x: x.get('conf', 0.0), reverse=True)
                     for d in sorted_dets:
                         raw_cls = CLASS_MAP_TYPE_DETECT.get(d.get('cls', -1))
@@ -293,6 +311,8 @@ class WeightedChartClassifier:
         if cache_key is not None:
             with self._cache_lock:
                 self._cache[cache_key] = (sorted_types, top_score, norm_weights)
+                if self.last_detected_panels:
+                    self._panel_cache[cache_key] = list(self.last_detected_panels)
 
         if top_score < threshold:
             logger.info("Top ensemble score %.2f is below threshold %.2f; returning 'unknown'.", top_score, threshold)

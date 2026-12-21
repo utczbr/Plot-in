@@ -241,33 +241,32 @@ class BarExtractor(BaseExtractor):
                     value_coord = y1 if abs(y1 - baseline_to_use) > abs(y2 - baseline_to_use) else y2
                     pixel_dimension = abs(value_coord - baseline_to_use)
                     try:
-                        value_at_end = float(scale_model_to_use(value_coord))
-                        value_at_baseline = float(scale_model_to_use(baseline_to_use))
-                        estimated_value = value_at_end - value_at_baseline
+                        # Evaluate the bar tip directly on the calibrated scale so
+                        # truncated/non-zero baselines (e.g. y starting at 1.6 or log
+                        # axes starting at 1) preserve their true axis values.
+                        estimated_value = float(scale_model_to_use(value_coord))
                     except Exception as e:
                         logging.warning(f"Scale model failed for vertical bar: {e}")
                         estimated_value = pixel_dimension if value_coord < baseline_to_use else -pixel_dimension
                         value_is_pixels = True
                 else: # horizontal
                     bar_left, bar_right = min(x1, x2), max(x1, x2)
-                    if baseline_coord <= bar_left:
+                    if baseline_to_use <= bar_left:
                         value_coord = bar_right
-                    elif baseline_coord >= bar_right:
+                    elif baseline_to_use >= bar_right:
                         value_coord = bar_left
                     else:
-                        dist_left = abs(bar_left - baseline_coord)
-                        dist_right = abs(bar_right - baseline_coord)
+                        dist_left = abs(bar_left - baseline_to_use)
+                        dist_right = abs(bar_right - baseline_to_use)
                         value_coord = bar_left if dist_left > dist_right else bar_right
                     
-                    pixel_dimension = abs(value_coord - baseline_coord)
-                    model = x_scale_model if x_scale_model is not None else scale_model
+                    pixel_dimension = abs(value_coord - baseline_to_use)
+                    model = x_scale_model if x_scale_model is not None else scale_model_to_use
                     try:
-                        value_at_end = float(model(value_coord))
-                        value_at_baseline = float(model(baseline_coord))
-                        estimated_value = value_at_end - value_at_baseline
+                        estimated_value = float(model(value_coord))
                     except Exception as e:
                         logging.warning(f"Scale model failed for horizontal bar: {e}")
-                        estimated_value = pixel_dimension if value_coord > baseline_coord else -pixel_dimension
+                        estimated_value = pixel_dimension if value_coord > baseline_to_use else -pixel_dimension
                         value_is_pixels = True
             else:
                 pixel_dimension = abs(y2 - y1) if is_vertical else abs(x2 - x1)

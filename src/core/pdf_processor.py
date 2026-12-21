@@ -183,7 +183,15 @@ def _process_page_with_doclayout_and_type_detect(
             filename = f"{pdf_stem}_page{page_num + 1:02d}_fig{c_idx + 1:02d}.png"
             file_path = output_dir / filename
             cv2.imwrite(str(file_path), crop_img)
-            p_rect = page_rect if page_rect is not None else fitz.Rect(bbox[0], bbox[1], bbox[2], bbox[3])
+            if page_rect is not None and w > 0 and h > 0:
+                p_rect = fitz.Rect(
+                    page_rect.x0 + (bbox[0] / float(w)) * page_rect.width,
+                    page_rect.y0 + (bbox[1] / float(h)) * page_rect.height,
+                    page_rect.x0 + (bbox[2] / float(w)) * page_rect.width,
+                    page_rect.y0 + (bbox[3] / float(h)) * page_rect.height,
+                )
+            else:
+                p_rect = fitz.Rect(bbox[0], bbox[1], bbox[2], bbox[3])
             page_charts.append({
                 'page_num': page_num + 1,
                 'image_index': c_idx + 1,
@@ -289,6 +297,7 @@ def _extract_images_from_page_optimized(
                     high_res_filename = f"{pdf_stem}_page{page_num+1:02d}_img{img_index+1:02d}_rendered.png"
                     high_res_path = output_dir / high_res_filename
                     rendered_buffer = cv_image
+                    effective_rect = rect
 
                     if img_rects:
                         try:
@@ -311,6 +320,7 @@ def _extract_images_from_page_optimized(
                                 rendered_buffer = cv2.cvtColor(pix_arr, cv2.COLOR_RGBA2BGR)
                             else:
                                 rendered_buffer = pix_arr
+                            effective_rect = padded_rect
                             del pixmap
                         except Exception as render_exc:
                             logger.warning(f"Failed to render padded high-res region for image {img_index}: {render_exc}")
@@ -322,10 +332,19 @@ def _extract_images_from_page_optimized(
 
                     if sub_chart_crops:
                         logger.info(f"Page {page_num + 1} embedded image {img_index + 1}: decompose_multipanel_figure split figure into {len(sub_chart_crops)} sub-chart(s)")
+                        rb_h, rb_w = rendered_buffer.shape[:2]
                         for sub_idx, (sb_bbox, sub_crop, pred_type) in enumerate(sub_chart_crops):
                             sub_filename = f"{pdf_stem}_page{page_num + 1:02d}_img{img_index + 1:02d}_sub{sub_idx + 1:02d}.png"
                             sub_file_path = output_dir / sub_filename
                             cv2.imwrite(str(sub_file_path), sub_crop)
+                            sub_pdf_rect = effective_rect
+                            if effective_rect is not None and rb_w > 0 and rb_h > 0:
+                                sub_pdf_rect = fitz.Rect(
+                                    effective_rect.x0 + (sb_bbox[0] / float(rb_w)) * effective_rect.width,
+                                    effective_rect.y0 + (sb_bbox[1] / float(rb_h)) * effective_rect.height,
+                                    effective_rect.x0 + (sb_bbox[2] / float(rb_w)) * effective_rect.width,
+                                    effective_rect.y0 + (sb_bbox[3] / float(rb_h)) * effective_rect.height,
+                                )
                             page_charts.append({
                                 'page_num': page_num + 1,
                                 'image_index': img_index + 1,
@@ -333,7 +352,7 @@ def _extract_images_from_page_optimized(
                                 'high_res_path': sub_file_path,
                                 'image_buffer': sub_crop,
                                 'dimensions': (sub_crop.shape[1], sub_crop.shape[0]),
-                                'pdf_rect': rect,
+                                'pdf_rect': sub_pdf_rect,
                                 'extraction_method': 'embedded_image_type_detect',
                                 'preliminary_type': pred_type,
                             })
@@ -353,7 +372,7 @@ def _extract_images_from_page_optimized(
                             'high_res_path':     high_res_path,
                             'image_buffer':      rendered_buffer,
                             'dimensions':        (rendered_buffer.shape[1], rendered_buffer.shape[0]),
-                            'pdf_rect':          rect,
+                            'pdf_rect':          effective_rect,
                             'extraction_method': 'embedded_image',
                         })
                         logger.info(f"Embedded image processed & rendered: {filename} ({rendered_buffer.shape[1]}x{rendered_buffer.shape[0]}px)")
@@ -571,12 +590,28 @@ def _save_processing_metadata(processed_charts: List[dict], output_dir: Path, pd
         }
         
         for chart in processed_charts:
+            raw_rect = chart.get('pdf_rect')
+            serialized_rect = None
+            if raw_rect is not None:
+                try:
+                    if hasattr(raw_rect, 'x0'):
+                        serialized_rect = [
+                            round(float(raw_rect.x0), 3),
+                            round(float(raw_rect.y0), 3),
+                            round(float(raw_rect.x1), 3),
+                            round(float(raw_rect.y1), 3),
+                        ]
+                    elif isinstance(raw_rect, (list, tuple)) and len(raw_rect) == 4:
+                        serialized_rect = [round(float(v), 3) for v in raw_rect]
+                except Exception:
+                    serialized_rect = None
             chart_meta = {
                 'page_num': chart.get('page_num'),
                 'original_file': str(chart.get('file_path', '')),
                 'high_res_file': str(chart.get('high_res_path', '')),
                 'dimensions': chart.get('dimensions'),
                 'high_res_dimensions': chart.get('high_res_dimensions'),
+                'pdf_rect': serialized_rect,
                 'extraction_method': chart.get('extraction_method'),
                 'processing_method': chart.get('processing_method'),
                 'errors': chart.get('high_res_error'),

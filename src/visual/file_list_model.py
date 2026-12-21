@@ -64,6 +64,7 @@ class FileListRoles:
     FailureReasonRole = Qt.ItemDataRole.UserRole + 5
     IsCachedRole = Qt.ItemDataRole.UserRole + 6
     TableStateRole = Qt.ItemDataRole.UserRole + 7
+    IsSplitRole = Qt.ItemDataRole.UserRole + 8
 
 
 # ---------------------------------------------------------------------------
@@ -94,6 +95,8 @@ class FileItem:
     failure_reason: Optional[str] = None
     is_cached: bool = False
     table_state: str = "not_added"
+    is_split: bool = False
+    split_panel_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -120,6 +123,8 @@ class FileListModel(QAbstractListModel):
         item = self._items[index.row()]
 
         if role == Qt.ItemDataRole.DisplayRole:
+            if item.is_split:
+                return f"[Split] {item.display_name}"
             if item.confidence is not None and item.state == ImageReviewState.NEEDS_REVIEW.value:
                 pct = item.confidence * 100.0 if item.confidence <= 1.0 else item.confidence
                 return f"[{pct:.0f}%] {item.display_name}"
@@ -127,6 +132,9 @@ class FileListModel(QAbstractListModel):
 
         elif role == Qt.ItemDataRole.ToolTipRole:
             lines = [f"File: {item.display_name}", f"Path: {item.path}", f"State: {item.state}"]
+            if item.is_split:
+                n_str = f" into {item.split_panel_count} panel(s)" if item.split_panel_count else ""
+                lines.append(f"Split{n_str} — excluded from accumulated table & export")
             if item.confidence is not None:
                 pct = item.confidence * 100.0 if item.confidence <= 1.0 else item.confidence
                 lines.append(f"Confidence: {pct:.1f}%")
@@ -154,6 +162,8 @@ class FileListModel(QAbstractListModel):
             return item.is_cached
         elif role == FileListRoles.TableStateRole:
             return item.table_state
+        elif role == FileListRoles.IsSplitRole:
+            return item.is_split
 
         return None
 
@@ -268,6 +278,66 @@ class FileListModel(QAbstractListModel):
             self.dataChanged.emit(idx, idx, [FileListRoles.IsCachedRole, Qt.ItemDataRole.ToolTipRole])
         return True
 
+    def insert_files_after(
+        self,
+        parent_path: str,
+        child_paths: List[str],
+        unique_stems: Optional[Dict[str, str]] = None,
+    ) -> int:
+        """Insert child panel files immediately after ``parent_path`` without resetting the model.
+
+        Returns the insertion start row index (or the existing row if no new paths were added).
+        """
+        stems = unique_stems or {}
+        parent_row = self._path_to_row.get(parent_path)
+        insert_at = (parent_row + 1) if parent_row is not None else len(self._items)
+
+        new_items: List[FileItem] = []
+        for fpath in child_paths:
+            if fpath in self._path_to_row:
+                continue
+            stem = stems.get(fpath, Path(fpath).stem)
+            display_name = os.path.basename(fpath)
+            new_items.append(FileItem(path=fpath, stem=stem, display_name=display_name))
+
+        if not new_items:
+            return insert_at
+
+        last_row = insert_at + len(new_items) - 1
+        self.beginInsertRows(QModelIndex(), insert_at, last_row)
+        self._items[insert_at:insert_at] = new_items
+        self._path_to_row = {it.path: idx for idx, it in enumerate(self._items)}
+        self.endInsertRows()
+        return insert_at
+
+    def mark_file_split(
+        self,
+        file_path: str,
+        panel_count: int = 0,
+        excluded: bool = True,
+    ) -> bool:
+        """Mark a parent image as split into child panels (excluded from accumulated table)."""
+        row = self._path_to_row.get(file_path)
+        if row is None or not (0 <= row < len(self._items)):
+            return False
+        item = self._items[row]
+        item.is_split = bool(excluded)
+        item.split_panel_count = int(panel_count)
+        if excluded:
+            item.table_state = "not_added"
+        idx = self.index(row, 0)
+        self.dataChanged.emit(
+            idx,
+            idx,
+            [
+                Qt.ItemDataRole.DisplayRole,
+                Qt.ItemDataRole.ToolTipRole,
+                FileListRoles.IsSplitRole,
+                FileListRoles.TableStateRole,
+            ],
+        )
+        return True
+
     def get_item(self, row: int) -> Optional[FileItem]:
         if 0 <= row < len(self._items):
             return self._items[row]
@@ -369,6 +439,7 @@ class FileListDelegate(QStyledItemDelegate):
 
         rect = option.rect
         state = index.data(FileListRoles.StateRole) or ImageReviewState.PENDING.value
+        is_split = bool(index.data(FileListRoles.IsSplitRole))
         text = index.data(Qt.ItemDataRole.DisplayRole) or ""
 
         # Background rendering with WCAG >= 4.5:1 contrast
@@ -379,11 +450,11 @@ class FileListDelegate(QStyledItemDelegate):
         elif is_hover:
             bg_color = QColor("#2a2d2e")
             border_color = QColor("#3e3e42")
-            text_color = QColor("#e0e0e0")
+            text_color = QColor("#a0a0a0") if is_split else QColor("#e0e0e0")
         else:
             bg_color = QColor("#1e1e1e")
             border_color = QColor("#252526")
-            text_color = QColor("#cccccc")
+            text_color = QColor("#888888") if is_split else QColor("#cccccc")
 
         painter.fillRect(rect, bg_color)
         painter.setPen(border_color)

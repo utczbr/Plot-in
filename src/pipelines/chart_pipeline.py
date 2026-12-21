@@ -161,6 +161,7 @@ class ChartAnalysisPipeline(BasePipeline):
         # it can be persisted into the result metadata for confidence
         # reporting (see _format_result / the 'unknown' early-return below),
         # instead of being computed and silently discarded as before.
+        self._last_detected_panels = []
         if chart_type:
             # A chart type was already confirmed upstream (e.g. re-extracting
             # after manual bbox correction). Skip reclassification and use a
@@ -201,6 +202,15 @@ class ChartAnalysisPipeline(BasePipeline):
                 "Chart type is 'unknown' (low classifier confidence). "
                 "Skipping detection / extraction."
             )
+            unknown_meta = {
+                'classification_result': 'unknown',
+                'skip_reason': 'Low classifier confidence',
+                'model_confidences': self._build_confidence_summary(
+                    ensemble_classification_conf, 0.0
+                ),
+            }
+            if getattr(self, '_last_detected_panels', None):
+                unknown_meta['detected_panels'] = list(self._last_detected_panels)
             return {
                 'image_file': image_path.name,
                 'original_image_path': str(image_path.resolve()),
@@ -209,13 +219,7 @@ class ChartAnalysisPipeline(BasePipeline):
                 'elements': [],
                 'calibration': {},
                 'baselines': [],
-                'metadata': {
-                    'classification_result': 'unknown',
-                    'skip_reason': 'Low classifier confidence',
-                    'model_confidences': self._build_confidence_summary(
-                        ensemble_classification_conf, 0.0
-                    ),
-                },
+                'metadata': unknown_meta,
                 'detections': {},
             }
 
@@ -425,6 +429,11 @@ class ChartAnalysisPipeline(BasePipeline):
             # Lets the GUI tell the user when some corrections could not be carried over.
             primary_final_result.setdefault('metadata', {})['label_overrides'] = override_report
 
+        if getattr(self, '_last_detected_panels', None):
+            primary_final_result.setdefault('metadata', {})['detected_panels'] = list(
+                self._last_detected_panels
+            )
+
         if provenance:
             primary_final_result['_provenance'] = provenance
 
@@ -460,6 +469,7 @@ class ChartAnalysisPipeline(BasePipeline):
             types, top_conf = ensemble.classify_image_with_conf(
                 img, advanced_settings=advanced_settings, top_k=top_k, image_path=image_path
             )
+            self._last_detected_panels = list(getattr(ensemble, 'last_detected_panels', []) or [])
 
             if types and types != ['unknown'] and 'heatmap' not in types and (top_conf is not None and top_conf < 0.70):
                 types = self._heatmap_rescue(img, types, advanced_settings, top_conf=top_conf)

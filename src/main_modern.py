@@ -955,7 +955,61 @@ Click to configure advanced options."""
         right_header_label.setProperty("sectionHeader", True)
         right_header_layout.addWidget(right_header_label)
         right_header_layout.addStretch()
+
+        self.split_panels_btn = QPushButton("Split / Rotate Panels")
+        split_icon_px = self._scaled_icon_px(13)
+        self.split_panels_btn.setIcon(
+            self.get_icon("draw-polygon-solid-full.svg", color="#d4d4d4", size=split_icon_px)
+        )
+        self.split_panels_btn.setIconSize(QSize(split_icon_px, split_icon_px))
+        self.split_panels_btn.setToolTip(
+            "Crop multi-panel figures into separate charts or rotate a sideways image 90°"
+        )
+        self.split_panels_btn.setEnabled(False)
+        self.split_panels_btn.setStyleSheet(
+            "QPushButton { background-color: #2d2d30; color: #e0e0e0; border: 1px solid #454545; "
+            "border-radius: 4px; padding: 3px 9px; font-size: 11px; } "
+            "QPushButton:hover { background-color: #3e3e42; border-color: #007acc; } "
+            "QPushButton:disabled { background-color: #252526; color: #666666; border-color: #333333; }"
+        )
+        self.split_panels_btn.clicked.connect(self.open_panel_splitter)
+        right_header_layout.addWidget(self.split_panels_btn)
         right_layout.addLayout(right_header_layout)
+
+        # Non-blocking multi-panel detection banner (shown when >1 chart panel is detected)
+        self._dismissed_multipanel_paths = set()
+        self.multipanel_banner = QFrame()
+        self.multipanel_banner.setVisible(False)
+        self.multipanel_banner.setStyleSheet(
+            "QFrame { background-color: #33270f; border: 1px solid #FF9800; border-radius: 4px; }"
+        )
+        mp_layout = QHBoxLayout(self.multipanel_banner)
+        mp_layout.setContentsMargins(8, 4, 8, 4)
+        mp_layout.setSpacing(8)
+        self.multipanel_banner_label = QLabel("Multiple charts detected — Split into separate panels?")
+        self.multipanel_banner_label.setStyleSheet(
+            "QLabel { color: #ffd68a; font-size: 11px; font-weight: bold; border: none; }"
+        )
+        mp_layout.addWidget(self.multipanel_banner_label, 1)
+
+        self.multipanel_split_btn = QPushButton("Split / Rotate Panels")
+        self.multipanel_split_btn.setStyleSheet(
+            "QPushButton { background-color: #FF9800; color: #1e1e1e; border: none; "
+            "border-radius: 3px; padding: 3px 10px; font-size: 11px; font-weight: bold; } "
+            "QPushButton:hover { background-color: #FFB74D; }"
+        )
+        self.multipanel_split_btn.clicked.connect(self.open_panel_splitter)
+        mp_layout.addWidget(self.multipanel_split_btn)
+
+        self.multipanel_dismiss_btn = QPushButton("Dismiss")
+        self.multipanel_dismiss_btn.setStyleSheet(
+            "QPushButton { background-color: transparent; color: #d4d4d4; border: 1px solid #665230; "
+            "border-radius: 3px; padding: 3px 8px; font-size: 10px; } "
+            "QPushButton:hover { background-color: #4a3a18; }"
+        )
+        self.multipanel_dismiss_btn.clicked.connect(self._dismiss_multipanel_banner)
+        mp_layout.addWidget(self.multipanel_dismiss_btn)
+        right_layout.addWidget(self.multipanel_banner)
         
         self.progress_bar = QProgressBar()
         self.progress_bar.setVisible(False)
@@ -2162,6 +2216,10 @@ Click to configure advanced options."""
 
         # Short-circuit: if a cached JSON result exists, load it directly.
         image_path = self.image_files[index]
+        if hasattr(self, "split_panels_btn") and self.split_panels_btn is not None:
+            self.split_panels_btn.setEnabled(bool(image_path))
+        if hasattr(self, "multipanel_banner") and self.multipanel_banner is not None:
+            self.multipanel_banner.setVisible(False)
         cached_json = self._benchmark_result_cache.get(image_path)
         if not cached_json and hasattr(self, "output_path_edit") and self.output_path_edit:
             out_dir = self.output_path_edit.text().strip()
@@ -2322,6 +2380,8 @@ Click to configure advanced options."""
 
         if hasattr(self, 'results_tab_widget'):
             self.results_tab_widget.setVisible(False)
+        if hasattr(self, 'multipanel_banner') and self.multipanel_banner is not None:
+            self.multipanel_banner.setVisible(False)
 
 
     def load_image_for_assisted_analysis(self):
@@ -2560,9 +2620,270 @@ Click to configure advanced options."""
         ).lower()
         self._show_editor_toolbar(True, chart_type=_chart_type)
         self._populate_protocol_tab()
+        self._update_multipanel_banner()
 
         self.results_tab_widget.setVisible(True)
         logging.debug("Results tab widget made visible")
+
+    def _dismiss_multipanel_banner(self) -> None:
+        if getattr(self, "current_image_path", None):
+            dismissed = getattr(self, "_dismissed_multipanel_paths", None)
+            if isinstance(dismissed, set):
+                dismissed.add(str(self.current_image_path))
+        if hasattr(self, "multipanel_banner") and self.multipanel_banner is not None:
+            self.multipanel_banner.setVisible(False)
+
+    def _update_multipanel_banner(self) -> None:
+        """Show a non-blocking banner when >1 chart panel was detected in the current image."""
+        banner = getattr(self, "multipanel_banner", None)
+        if banner is None:
+            return
+        res = getattr(self, "current_analysis_result", None)
+        img_path = getattr(self, "current_image_path", None)
+        if hasattr(self, "split_panels_btn") and self.split_panels_btn is not None:
+            self.split_panels_btn.setEnabled(bool(img_path))
+
+        if not isinstance(res, dict) or not img_path:
+            banner.setVisible(False)
+            return
+
+        if res.get("excluded_from_export") or res.get("split_into_panels"):
+            banner.setVisible(False)
+            return
+
+        dismissed = getattr(self, "_dismissed_multipanel_paths", set())
+        if str(img_path) in dismissed:
+            banner.setVisible(False)
+            return
+
+        metadata = res.get("metadata") if isinstance(res.get("metadata"), dict) else {}
+        detected_panels = metadata.get("detected_panels") if isinstance(metadata, dict) else None
+        if isinstance(detected_panels, list) and len(detected_panels) >= 2:
+            if hasattr(self, "multipanel_banner_label") and self.multipanel_banner_label is not None:
+                self.multipanel_banner_label.setText(
+                    f"Multiple charts detected ({len(detected_panels)} panels) — Split into separate panels?"
+                )
+            banner.setVisible(True)
+        else:
+            banner.setVisible(False)
+
+    def _resolve_current_asset_provenance(self, image_path: str) -> Optional[dict]:
+        """Gather PDF and panel provenance for ``image_path`` from resolved assets and analysis result."""
+        prov: dict = {}
+        res = getattr(self, "current_analysis_result", None)
+        if isinstance(res, dict) and isinstance(res.get("_provenance"), dict):
+            prov.update(res["_provenance"])
+
+        target_norm = os.path.normcase(os.path.normpath(str(image_path)))
+        assets = getattr(self, "_resolved_assets", None) or []
+        for asset in assets:
+            if os.path.normcase(os.path.normpath(str(asset.image_path))) == target_norm:
+                from core.input_resolver import asset_provenance_dict
+                asset_prov = asset_provenance_dict(asset)
+                if isinstance(asset_prov, dict):
+                    for k, v in asset_prov.items():
+                        prov.setdefault(k, v)
+                break
+        return prov or None
+
+    def open_panel_splitter(self) -> None:
+        """Open the interactive Crop & Rotate Panels dialog for the currently selected image."""
+        image_path = getattr(self, "current_image_path", None)
+        if not image_path and getattr(self, "image_files", None):
+            idx = getattr(self, "current_image_index", -1)
+            if 0 <= idx < len(self.image_files):
+                image_path = self.image_files[idx]
+
+        if not image_path or not Path(str(image_path)).is_file():
+            QMessageBox.information(self, "No Image", "Select an image first to split or rotate panels.")
+            return
+
+        res = getattr(self, "current_analysis_result", None)
+        proposals = []
+        if isinstance(res, dict):
+            meta = res.get("metadata") if isinstance(res.get("metadata"), dict) else {}
+            raw_props = meta.get("detected_panels")
+            if isinstance(raw_props, list):
+                proposals = raw_props
+
+        parent_prov = self._resolve_current_asset_provenance(str(image_path))
+        is_pdf_backed = bool(
+            isinstance(parent_prov, dict)
+            and parent_prov.get("source_document")
+            and str(parent_prov.get("source_document")).lower().endswith(".pdf")
+            and parent_prov.get("page_index") is not None
+            and isinstance(parent_prov.get("pdf_rect"), (list, tuple))
+            and len(parent_prov.get("pdf_rect")) == 4
+        )
+
+        model_manager = getattr(getattr(self, "context", None), "model_manager", None)
+
+        from visual.panel_splitter_dialog import PanelSplitterDialog
+        try:
+            dialog = PanelSplitterDialog(
+                image_path=image_path,
+                initial_proposals=proposals,
+                model_manager=model_manager,
+                is_pdf_backed=is_pdf_backed,
+                allow_exclude_parent=True,
+                parent=self,
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Panel Splitter Error", f"Could not open image:\n{exc}")
+            return
+
+        if dialog.exec() != dialog.DialogCode.Accepted:
+            return
+
+        specs = dialog.get_crop_specs()
+        if not specs:
+            return
+
+        try:
+            self._apply_panel_split(
+                str(image_path),
+                specs,
+                view_rotation_deg=dialog.view_rotation_deg,
+                exclude_parent=dialog.exclude_parent,
+                analyze_immediately=dialog.analyze_immediately,
+            )
+        except Exception as exc:
+            logging.exception("Panel split failed: %s", exc)
+            QMessageBox.critical(self, "Panel Split Error", f"Failed to extract panel crops:\n{exc}")
+
+    def _apply_panel_split(
+        self,
+        parent_image_path: str,
+        specs,
+        *,
+        view_rotation_deg: int = 0,
+        exclude_parent: bool = True,
+        analyze_immediately: bool = True,
+    ):
+        """Materialize panel crops, insert child assets beneath the parent, and exclude parent if requested."""
+        from core.accumulated_table import remove_image_from_accumulated_table
+        from core.export_manager import atomic_write_json
+        from core.input_resolver import ResolvedAsset
+        from core.panel_splitter import materialize_panel_crops
+        from visual.file_list_controller import compute_unique_image_stem
+
+        out_dir_str = (
+            self.output_path_edit.text().strip()
+            if hasattr(self, "output_path_edit") and self.output_path_edit
+            else ""
+        )
+        output_dir = Path(out_dir_str) if out_dir_str else (Path(parent_image_path).parent / "output")
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        parent_prov = self._resolve_current_asset_provenance(parent_image_path)
+        outputs = materialize_panel_crops(
+            parent_image_path=parent_image_path,
+            specs=specs,
+            output_dir=output_dir,
+            view_rotation_deg=view_rotation_deg,
+            parent_provenance=parent_prov,
+        )
+        if not outputs:
+            self.update_status("⚠️ No valid panel crops were created")
+            return []
+
+        # Insert child assets right below parent in _resolved_assets, image_files, _unique_stems, and FileListModel
+        if not hasattr(self, "image_files") or self.image_files is None:
+            self.image_files = []
+        if not hasattr(self, "_resolved_assets") or self._resolved_assets is None:
+            self._resolved_assets = []
+        if not hasattr(self, "_unique_stems") or self._unique_stems is None:
+            self._unique_stems = {}
+
+        parent_norm = os.path.normcase(os.path.normpath(str(parent_image_path)))
+        parent_idx = -1
+        for i_f, f_path in enumerate(self.image_files):
+            if f_path == parent_image_path or os.path.normcase(os.path.normpath(str(f_path))) == parent_norm:
+                parent_idx = i_f
+                break
+        insert_pos = (parent_idx + 1) if parent_idx >= 0 else len(self.image_files)
+
+        child_paths: list = []
+        child_assets: list = []
+        for out in outputs:
+            cpath_str = str(out.image_path)
+            child_paths.append(cpath_str)
+            self._unique_stems[cpath_str] = compute_unique_image_stem(out.image_path)
+            raw_rect = out.provenance.get("pdf_rect")
+            rect_tuple = tuple(float(v) for v in raw_rect[:4]) if isinstance(raw_rect, (list, tuple)) and len(raw_rect) == 4 else None
+            child_assets.append(
+                ResolvedAsset(
+                    image_path=out.image_path,
+                    source_document=out.provenance.get("source_document"),
+                    page_index=out.provenance.get("page_index"),
+                    figure_id=out.provenance.get("figure_id"),
+                    pdf_rect=rect_tuple,
+                    extra_provenance=out.provenance,
+                )
+            )
+
+        self.image_files[insert_pos:insert_pos] = child_paths
+        if len(self._resolved_assets) >= insert_pos:
+            self._resolved_assets[insert_pos:insert_pos] = child_assets
+        else:
+            self._resolved_assets.extend(child_assets)
+
+        if hasattr(self, "file_list_model") and self.file_list_model is not None:
+            self.file_list_model.insert_files_after(parent_image_path, child_paths, self._unique_stems)
+
+        if exclude_parent:
+            if hasattr(self, "file_list_model") and self.file_list_model is not None:
+                self.file_list_model.mark_file_split(
+                    parent_image_path, panel_count=len(outputs), excluded=True
+                )
+
+            parent_stem = self._get_unique_stem(parent_image_path) if hasattr(self, "_get_unique_stem") else Path(parent_image_path).stem
+            try:
+                remove_image_from_accumulated_table(output_dir, parent_stem, stem=parent_stem)
+            except Exception as exc:
+                logging.warning("Could not remove split parent from accumulated table: %s", exc)
+
+            # Mark cached parent analysis JSON (and live dict) so batch export skips it
+            parent_json = output_dir / f"{parent_stem}_analysis.json"
+            if parent_json.is_file():
+                try:
+                    cached_parent = json.loads(parent_json.read_text(encoding="utf-8"))
+                    if isinstance(cached_parent, dict):
+                        cached_parent["excluded_from_export"] = True
+                        cached_parent["split_into_panels"] = list(child_paths)
+                        atomic_write_json(parent_json, cached_parent, compact=False, indent=2)
+                except Exception as exc:
+                    logging.warning("Could not mark parent analysis JSON as split: %s", exc)
+
+            if (
+                isinstance(getattr(self, "current_analysis_result", None), dict)
+                and getattr(self, "current_image_path", None) == parent_image_path
+            ):
+                self.current_analysis_result["excluded_from_export"] = True
+                self.current_analysis_result["split_into_panels"] = list(child_paths)
+
+        if hasattr(self, "multipanel_banner") and self.multipanel_banner is not None:
+            self.multipanel_banner.setVisible(False)
+        if hasattr(self, "_sync_navigation_bar"):
+            self._sync_navigation_bar()
+        if hasattr(self, "_sync_accumulated_table_ui"):
+            self._sync_accumulated_table_ui()
+
+        pdf_hi = sum(1 for o in outputs if o.rendered_from_pdf)
+        hi_note = f" ({pdf_hi} re-rendered from PDF at 350 DPI)" if pdf_hi else ""
+        self.update_status(f"✂️ Extracted {len(outputs)} panel(s){hi_note}")
+
+        if analyze_immediately and child_paths:
+            self.load_image_by_index(insert_pos)
+        elif child_paths:
+            self.current_image_index = insert_pos
+            self.current_image_path = child_paths[0]
+            if hasattr(self, "highlight_selected_file"):
+                self.highlight_selected_file(insert_pos)
+            if hasattr(self, "_sync_navigation_bar"):
+                self._sync_navigation_bar()
+
+        return outputs
 
     def _populate_ocr_tab(self):
         self.data_content_widget.setUpdatesEnabled(False)
@@ -3889,6 +4210,18 @@ Click to configure advanced options."""
         if not self.current_analysis_result:
             QMessageBox.information(self, "Accumulated Table", "No analysis results to add.")
             return False
+
+        if self.current_analysis_result.get("excluded_from_export") or self.current_analysis_result.get("split_into_panels"):
+            reply = QMessageBox.question(
+                self,
+                "Split Parent Image",
+                "This image was split into separate child panels and excluded to prevent duplicate rows.\n"
+                "Do you still want to add its original unsplit rows to the accumulated table?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return False
 
         out_dir = self._resolve_output_dir()
         if out_dir is None:

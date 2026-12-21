@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,8 @@ class ResolvedAsset(NamedTuple):
     figure_id: Optional[str]
     image_buffer: Optional[Any] = None
     confidence_info: Optional[Dict[str, Union[float, bool, str]]] = None
+    pdf_rect: Optional[Tuple[float, float, float, float]] = None
+    extra_provenance: Optional[Dict[str, Any]] = None
 
 
 def _make_figure_id(pdf_stem: str, page_num: int, img_index: int) -> str:
@@ -120,6 +122,7 @@ def _expand_pdf(
                                 'high_res_path': c.get('high_res_file'),
                                 'dimensions': c.get('dimensions'),
                                 'confidence_info': c.get('confidence_info'),
+                                'pdf_rect': c.get('pdf_rect'),
                             } for idx, c in enumerate(cached_charts)]
                             logger.info("Reusing %d pre-rendered chart(s) for %s from %s", len(charts), pdf_path.name, metadata_file.name)
             except Exception as exc:
@@ -163,6 +166,22 @@ def _expand_pdf(
         img_index = chart.get('image_index', 0)
         figure_id = _make_figure_id(pdf_path.stem, page_num, img_index)
 
+        raw_rect = chart.get('pdf_rect')
+        norm_rect: Optional[Tuple[float, float, float, float]] = None
+        if raw_rect is not None:
+            try:
+                if hasattr(raw_rect, 'x0'):
+                    norm_rect = (
+                        float(raw_rect.x0),
+                        float(raw_rect.y0),
+                        float(raw_rect.x1),
+                        float(raw_rect.y1),
+                    )
+                elif isinstance(raw_rect, (list, tuple)) and len(raw_rect) == 4:
+                    norm_rect = tuple(float(v) for v in raw_rect)
+            except Exception:
+                norm_rect = None
+
         assets.append(ResolvedAsset(
             image_path=Path(high_res_path),
             source_document=str(pdf_path),
@@ -170,6 +189,7 @@ def _expand_pdf(
             figure_id=figure_id,
             image_buffer=chart.get('image_buffer'),
             confidence_info=chart.get('confidence_info'),
+            pdf_rect=norm_rect,
         ))
 
     # Upfront classification on PDF-extracted assets if model_manager is available and loaded
@@ -399,15 +419,21 @@ def resolve_input_assets(
 
 
 def asset_provenance_dict(asset: ResolvedAsset) -> Optional[Dict[str, Any]]:
-    """Return a JSON-safe provenance dict, or None for native images.
+    """Return a JSON-safe provenance dict, or None for native images without extra provenance.
 
-    Only includes str/int fields — no Path objects — so the result
+    Only includes JSON-safe primitive/list fields — no Path objects — so the result
     is safe for json.dump without custom serializers.
     """
-    if asset.source_document is None:
+    extra = asset.extra_provenance if isinstance(asset.extra_provenance, dict) and asset.extra_provenance else None
+    if asset.source_document is None and extra is None:
         return None
-    return {
-        'source_document': asset.source_document,
-        'page_index': asset.page_index,
-        'figure_id': asset.figure_id,
-    }
+    prov: Dict[str, Any] = {}
+    if extra is not None:
+        prov.update(extra)
+    if asset.source_document is not None:
+        prov['source_document'] = asset.source_document
+        prov['page_index'] = asset.page_index
+        prov['figure_id'] = asset.figure_id
+    if asset.pdf_rect is not None and len(asset.pdf_rect) == 4:
+        prov['pdf_rect'] = [float(v) for v in asset.pdf_rect]
+    return prov
